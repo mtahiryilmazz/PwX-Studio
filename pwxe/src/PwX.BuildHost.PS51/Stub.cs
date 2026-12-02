@@ -87,6 +87,7 @@ namespace PwX.Stub
 #if PWX_INPROCESS
                 string scriptText = File.ReadAllText(scriptPath, Encoding.UTF8);
                 InitialSessionState iss = InitialSessionState.CreateDefault();
+                iss.ExecutionPolicy = Microsoft.PowerShell.ExecutionPolicy.Bypass;
                 var host = new PwxInProcessHost();
                 using (Runspace rs = RunspaceFactory.CreateRunspace(host, iss))
                 {
@@ -100,14 +101,35 @@ namespace PwX.Stub
                         ps.AddScript(scriptText);
                         ScriptArguments.Apply(ps, scriptText, args);
 
-#if !PWX_NO_OUTPUT
-                        Collection<PSObject> results = ps.Invoke();
-#if !PWX_GUI
-                        foreach (var item in results)
+#if !PWX_GUI && !PWX_NO_OUTPUT
+                        PSDataCollection<PSObject> output = new PSDataCollection<PSObject>();
+                        output.DataAdded += delegate(object sender, DataAddedEventArgs e)
                         {
-                            if (item != null) Console.WriteLine(item.ToString());
-                        }
-#endif
+                            PSDataCollection<PSObject> col = sender as PSDataCollection<PSObject>;
+                            if (col == null) return;
+                            PSObject item = col[e.Index];
+                            if (item != null)
+                            {
+                                lock (PwxInProcessUI.ConsoleLock)
+                                {
+                                    Console.WriteLine(item.ToString());
+                                }
+                            }
+                        };
+                        ps.Streams.Error.DataAdded += delegate(object sender, DataAddedEventArgs e)
+                        {
+                            PSDataCollection<ErrorRecord> col = sender as PSDataCollection<ErrorRecord>;
+                            if (col == null) return;
+                            ErrorRecord err = col[e.Index];
+                            if (err != null)
+                            {
+                                lock (PwxInProcessUI.ConsoleLock)
+                                {
+                                    Console.Error.WriteLine(err.ToString());
+                                }
+                            }
+                        };
+                        ps.Invoke<PSObject>(null, output);
 #else
                         ps.Invoke();
 #endif
@@ -116,11 +138,8 @@ namespace PwX.Stub
 
                         if (ps.HadErrors && ps.Streams.Error.Count > 0)
                         {
-#if !PWX_NO_OUTPUT && !PWX_GUI
-                            foreach (var err in ps.Streams.Error)
-                            {
-                                if (err != null) Console.Error.WriteLine(err.ToString());
-                            }
+#if PWX_GUI
+                            Fatal(ps.Streams.Error[0].ToString());
 #endif
                             return 1;
                         }
@@ -163,7 +182,7 @@ namespace PwX.Stub
             }
             finally
             {
-#if PWX_UTF8_OUTPUT
+#if PWX_UTF8_OUTPUT && !PWX_GUI
                 try { if (oldCp != 0) SetConsoleOutputCP(oldCp); } catch { }
 #endif
                 try { if (workDir != null && Directory.Exists(workDir)) Directory.Delete(workDir, true); } catch { }
@@ -199,6 +218,14 @@ namespace PwX.Stub
 
         private static void Fatal(string message)
         {
+#if DEBUG || PWX_TESTHOOKS
+            string log = Environment.GetEnvironmentVariable("PWX_ERROR_LOG");
+            if (!string.IsNullOrEmpty(log))
+            {
+                try { File.AppendAllText(log, message + Environment.NewLine, new UTF8Encoding(false)); } catch { }
+                return;
+            }
+#endif
 #if PWX_GUI
             try { MessageBoxW(IntPtr.Zero, message, "PwX", 0x10); } catch { }
 #else
@@ -333,7 +360,12 @@ namespace PwX.Stub
             ShouldExit = true;
         }
 
-        public override void EnterNestedPrompt() { }
+        public override void EnterNestedPrompt()
+        {
+#if PWX_GUI
+            throw new NotSupportedException("GUI modunda ic ice konsol istemi desteklenmez.");
+#endif
+        }
         public override void ExitNestedPrompt() { }
         public override void NotifyBeginApplication() { }
         public override void NotifyEndApplication() { }
@@ -341,21 +373,184 @@ namespace PwX.Stub
 
     internal sealed class PwxInProcessUI : PSHostUserInterface
     {
+        internal static readonly object ConsoleLock = new object();
+
         public override PSHostRawUserInterface RawUI { get { return null; } }
-        public override string ReadLine() { return Console.ReadLine(); }
-        public override System.Security.SecureString ReadLineAsSecureString() { return null; }
-        public override void Write(string value) { Console.Write(value); }
-        public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) { Console.Write(value); }
-        public override void WriteLine(string value) { Console.WriteLine(value); }
-        public override void WriteErrorLine(string value) { Console.Error.WriteLine(value); }
+
+        public override string ReadLine()
+        {
+#if PWX_GUI
+            throw new NotSupportedException("GUI modunda Read-Host desteklenmez.");
+#else
+            return Console.ReadLine();
+#endif
+        }
+
+        public override System.Security.SecureString ReadLineAsSecureString()
+        {
+#if PWX_GUI
+            throw new NotSupportedException("GUI modunda parola istemi desteklenmez.");
+#else
+            return null;
+#endif
+        }
+
+#if !PWX_GUI && !PWX_NO_OUTPUT
+        public override void Write(string value)
+        {
+            lock (ConsoleLock)
+            {
+                Console.Write(value);
+            }
+        }
+
+        public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value)
+        {
+            lock (ConsoleLock)
+            {
+                if (Console.IsOutputRedirected)
+                {
+                    Console.Write(value);
+                    return;
+                }
+                bool changed = false;
+                ConsoleColor oldFg = ConsoleColor.Gray;
+                ConsoleColor oldBg = ConsoleColor.Black;
+                try
+                {
+                    oldFg = Console.ForegroundColor;
+                    oldBg = Console.BackgroundColor;
+                    if (Enum.IsDefined(typeof(ConsoleColor), foregroundColor))
+                    {
+                        Console.ForegroundColor = foregroundColor;
+                        changed = true;
+                    }
+                    if (Enum.IsDefined(typeof(ConsoleColor), backgroundColor))
+                    {
+                        Console.BackgroundColor = backgroundColor;
+                        changed = true;
+                    }
+                }
+                catch { }
+                try
+                {
+                    Console.Write(value);
+                }
+                finally
+                {
+                    if (changed)
+                    {
+                        try { Console.ForegroundColor = oldFg; } catch { }
+                        try { Console.BackgroundColor = oldBg; } catch { }
+                    }
+                }
+            }
+        }
+
+        public override void WriteLine(string value)
+        {
+            lock (ConsoleLock)
+            {
+                Console.WriteLine(value);
+            }
+        }
+
+        public override void WriteErrorLine(string value)
+        {
+            lock (ConsoleLock)
+            {
+                Console.Error.WriteLine(value);
+            }
+        }
+
+        public override void WriteDebugLine(string message)
+        {
+            lock (ConsoleLock)
+            {
+                Console.WriteLine("DEBUG: " + message);
+            }
+        }
+
+        public override void WriteProgress(long sourceId, ProgressRecord record)
+        {
+            if (record == null || record.RecordType == ProgressRecordType.Completed) return;
+            if (Console.IsOutputRedirected) return;
+            lock (ConsoleLock)
+            {
+                try
+                {
+                    string pct = record.PercentComplete >= 0 ? (" " + record.PercentComplete + "%") : string.Empty;
+                    string title = string.IsNullOrEmpty(record.StatusDescription)
+                        ? (record.Activity + pct)
+                        : (record.Activity + " - " + record.StatusDescription + pct);
+                    if (title.Length > 240) title = title.Substring(0, 240);
+                    Console.Title = title;
+                }
+                catch { }
+            }
+        }
+
+        public override void WriteVerboseLine(string message)
+        {
+            lock (ConsoleLock)
+            {
+                Console.WriteLine("VERBOSE: " + message);
+            }
+        }
+
+        public override void WriteWarningLine(string message)
+        {
+            lock (ConsoleLock)
+            {
+                Console.WriteLine("[UYARI] " + message);
+            }
+        }
+#else
+        public override void Write(string value) { }
+        public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) { }
+        public override void WriteLine(string value) { }
+        public override void WriteErrorLine(string value) { }
         public override void WriteDebugLine(string message) { }
         public override void WriteProgress(long sourceId, ProgressRecord record) { }
         public override void WriteVerboseLine(string message) { }
-        public override void WriteWarningLine(string message) { Console.WriteLine("[UYARI] " + message); }
-        public override System.Collections.Generic.Dictionary<string, PSObject> Prompt(string caption, string message, Collection<FieldDescription> descriptions) { return null; }
-        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName) { return null; }
-        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName, PSCredentialTypes allowedCredentialTypes, PSCredentialUIOptions options) { return null; }
-        public override int PromptForChoice(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice) { return defaultChoice; }
+        public override void WriteWarningLine(string message) { }
+#endif
+
+        public override System.Collections.Generic.Dictionary<string, PSObject> Prompt(string caption, string message, Collection<FieldDescription> descriptions)
+        {
+#if PWX_GUI
+            throw new NotSupportedException("Interactive prompts are not supported in GUI mode.");
+#else
+            return null;
+#endif
+        }
+
+        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName)
+        {
+#if PWX_GUI
+            throw new NotSupportedException("Credential prompts are not supported in GUI mode.");
+#else
+            return null;
+#endif
+        }
+
+        public override PSCredential PromptForCredential(string caption, string message, string userName, string targetName, PSCredentialTypes allowedCredentialTypes, PSCredentialUIOptions options)
+        {
+#if PWX_GUI
+            throw new NotSupportedException("GUI modunda kimlik bilgisi istemi desteklenmez.");
+#else
+            return null;
+#endif
+        }
+
+        public override int PromptForChoice(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice)
+        {
+#if PWX_GUI
+            throw new NotSupportedException("GUI modunda secim istemi desteklenmez.");
+#else
+            return defaultChoice;
+#endif
+        }
     }
 
     internal static class ScriptArguments

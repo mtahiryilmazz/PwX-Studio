@@ -1,2 +1,2 @@
-﻿f27e41573a32b6441a8cd23d8b2c7ba29e0644aa2d9d38e4a6d4b012657f4d82 *PwX-Studio-v2.0.0.exe
-1a1eafa97faeba9a4b97cfd99fa573943b0163323dfbbfb59fe52a1c5f9b204e *PwX-Studio-v2.0.0.ps1
+﻿c4556282eb2c59c9b449011f1c2550c3a8fd6bebe5a2fda684c584f559dcf528  PwX-Studio-v2.1.0.exe
+ddffe89b1299f383b7cfdbb3d2d1a73e6a5e3de4431e111a0c0734d55b0458f9  PwX-Studio-v2.1.0.ps1

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   PwX Build Engine - Standalone .ps1 -> .exe converter (CLI).
@@ -15,13 +15,13 @@
 param(
     [Parameter(Mandatory)][string]$Source,
     [string]$Output,
-    [ValidateSet('PS51', 'PS7')][string]$Target = 'PS7',
+    [ValidateSet('PS51', 'PS7')][string]$Target = 'PS51',
     [ValidateSet('Console', 'Gui')][string]$Mode = 'Console',
-    [ValidateSet('SelfContained', 'FrameworkDependent')][string]$RuntimeMode = 'SelfContained',
+    [Alias('Runtime')][ValidateSet('SelfContained', 'FrameworkDependent')][string]$RuntimeMode = 'SelfContained',
     [ValidateSet('win-x86', 'win-x64', 'win-arm64')][string]$Architecture = 'win-x64',
     [switch]$SingleFile,
     [string]$Icon,
-    [string]$ProductName,
+    [Alias('Title')][string]$ProductName,
     [string]$CompanyName,
     [string]$Description,
     [string]$FileVersion = '1.0.0.0',
@@ -39,8 +39,8 @@ param(
     [ValidateSet('asInvoker', 'requireAdministrator', 'highestAvailable')][string]$ExecutionLevel = 'asInvoker',
     [string]$CertificateThumbprint,
     [string]$CertificateFile,
-    [string]$CertificatePassword,
-    [string]$TimestampServer = 'http://timestamp.digicert.com',
+    [object]$CertificatePassword,
+    [string]$TimestampServer = 'https://timestamp.digicert.com',
     [bool]$Utf8 = $true,
     [bool]$Unicode = $false,
     [bool]$Dpi = $false,
@@ -136,98 +136,199 @@ function Invoke-CodeSign {
         [string]$TargetExe,
         [string]$Thumbprint,
         [string]$CertFile,
-        [string]$CertPassword,
+        [object]$CertPassword,
         [string]$Timestamp
     )
-    if (-not $Thumbprint -and -not $CertFile) { return }
+    if (-not $Thumbprint -and -not $CertFile) {
+        return [pscustomobject]@{ Signed = $false; Timestamped = $false }
+    }
 
     Write-Log 'Signing executable...'
     $cert = $null
     $cleanThumb = $null
+    $signThumb = $null
+    $fromLocalMachine = $false
+    $importedForSign = $false
+    $secPass = $null
+
+    # Normalize certificate password without exposing plaintext on child command lines
+    if ($null -ne $CertPassword) {
+        if ($CertPassword -is [System.Security.SecureString]) {
+            if ($CertPassword.Length -gt 0) { $secPass = $CertPassword }
+        }
+        elseif ($CertPassword -is [System.Management.Automation.PSCredential]) {
+            if ($CertPassword.Password -and $CertPassword.Password.Length -gt 0) { $secPass = $CertPassword.Password }
+        }
+        elseif ($CertPassword -is [string]) {
+            if (-not [string]::IsNullOrEmpty($CertPassword)) {
+                $secPass = ConvertTo-SecureString -String $CertPassword -AsPlainText -Force
+            }
+        }
+        else {
+            Stop-Build 'PWX5001' "Unsupported CertificatePassword type '$($CertPassword.GetType().FullName)'. Expected SecureString, PSCredential, or String."
+        }
+    }
+
     if ($Thumbprint) {
         $cleanThumb = ($Thumbprint -replace '\s+', '').ToUpperInvariant()
-        $cert = Get-ChildItem -Path Cert:\CurrentUser\My, Cert:\LocalMachine\My -Recurse -ErrorAction SilentlyContinue |
+        $cert = Get-ChildItem -Path 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\My' -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.Thumbprint -eq $cleanThumb } | Select-Object -First 1
         if (-not $cert) {
             Stop-Build 'PWX5001' "Code signing certificate with thumbprint '$Thumbprint' not found in Cert:\CurrentUser\My or Cert:\LocalMachine\My."
         }
+        $fromLocalMachine = ($cert.PSParentPath -match 'LocalMachine')
+        $signThumb = $cert.Thumbprint
     }
     elseif ($CertFile) {
-        $fullCertPath = (Resolve-Path -LiteralPath $CertFile -ErrorAction SilentlyContinue).Path
-        if (-not $fullCertPath -or -not (Test-Path -LiteralPath $fullCertPath)) {
+        $resolvedCert = if (-not [string]::IsNullOrWhiteSpace($CertFile)) {
+            Resolve-Path -LiteralPath $CertFile -ErrorAction SilentlyContinue
+        } else { $null }
+        $fullCertPath = if ($resolvedCert) { @($resolvedCert)[0].ProviderPath } else { $null }
+        if (-not $fullCertPath -or -not (Test-Path -LiteralPath $fullCertPath -PathType Leaf -ErrorAction SilentlyContinue)) {
             Stop-Build 'PWX5001' "Code signing certificate file not found: $CertFile"
         }
         try {
-            if ($CertPassword) {
-                $secPass = if ($CertPassword -is [System.Security.SecureString]) { $CertPassword } else { ConvertTo-SecureString $CertPassword -AsPlainText -Force }
-                $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($fullCertPath, $secPass, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
-            } else {
-                $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($fullCertPath)
+            $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet -bor
+                     [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet -bor
+                     [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+            if ($null -ne $secPass) {
+                $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($fullCertPath, $secPass, $flags)
+            }
+            else {
+                $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($fullCertPath, [string]::Empty, $flags)
             }
         }
         catch {
             Stop-Build 'PWX5001' "Failed to load certificate from $CertFile : $($_.Exception.Message)"
         }
-    }
-
-    # 1. Try signtool.exe if available (best RFC 3161 timestamping)
-    $signtool = $null
-    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
-    if ($cmd) { $signtool = $cmd.Source }
-    else {
-        $kitsBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-        if (Test-Path -LiteralPath $kitsBin) {
-            $cands = @(Get-ChildItem -LiteralPath $kitsBin -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'x64' })
-            if ($cands.Count -gt 0) { $signtool = $cands[0].FullName }
-        }
+        $signThumb = $cert.Thumbprint
     }
 
     $signed = $false
-    if ($signtool) {
-        Write-Log "Using signtool: $signtool" 'Debug'
-        $stArgs = New-Object System.Collections.Generic.List[string]
-        $stArgs.Add('sign'); $stArgs.Add('/fd'); $stArgs.Add('SHA256')
-        if ($Timestamp) {
-            $stArgs.Add('/tr'); $stArgs.Add($Timestamp); $stArgs.Add('/td'); $stArgs.Add('SHA256')
+    $timestamped = $false
+    try {
+        # Pre-sign certificate validation (private key, validity window, Code Signing EKU)
+        if (-not $cert.HasPrivateKey) {
+            Stop-Build 'PWX5001' "Certificate '$($cert.Subject)' ($($cert.Thumbprint)) does not contain a private key."
         }
-        if ($cleanThumb) {
-            $stArgs.Add('/sha1'); $stArgs.Add($cleanThumb)
+        $now = Get-Date
+        if ($now -lt $cert.NotBefore -or $now -gt $cert.NotAfter) {
+            Stop-Build 'PWX5001' "Certificate '$($cert.Subject)' ($($cert.Thumbprint)) is outside its validity period ($($cert.NotBefore.ToString('u')) .. $($cert.NotAfter.ToString('u')))."
         }
-        elseif ($CertFile) {
-            $stArgs.Add('/f'); $stArgs.Add($fullCertPath)
-            if ($CertPassword) { $stArgs.Add('/p'); $stArgs.Add($CertPassword) }
-        }
-        $stArgs.Add($TargetExe)
-        $code = Invoke-Native $signtool $stArgs.ToArray() (Split-Path -Parent $TargetExe)
-        if ($code -eq 0) {
-            $signed = $true
-            Write-Log 'Binary successfully signed with signtool.'
+        $ekuExts = @($cert.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] })
+        if ($ekuExts.Count -gt 0) {
+            $ekuOids = @($ekuExts | ForEach-Object { $_.EnhancedKeyUsages } | ForEach-Object { $_.Value })
+            if ($ekuOids -notcontains '1.3.6.1.5.5.7.3.3') {
+                Stop-Build 'PWX5001' "Certificate '$($cert.Subject)' ($($cert.Thumbprint)) does not have the Code Signing EKU (1.3.6.1.5.5.7.3.3)."
+            }
         }
         else {
-            Write-Log "signtool failed (exit code $code), attempting fallback to Set-AuthenticodeSignature..." 'Warning'
+            Write-Log "Certificate '$($cert.Subject)' ($($cert.Thumbprint)) has no Enhanced Key Usage extensions; proceeding without EKU restriction." 'Warning'
+        }
+
+        # Ephemeral CurrentUser\My import for PFX files so signtool.exe signs via /sha1 with zero /p CLI exposure
+        if ($CertFile) {
+            $existingStoreCert = Get-Item -LiteralPath (Join-Path 'Cert:\CurrentUser\My' $signThumb) -ErrorAction SilentlyContinue
+            if (-not $existingStoreCert) {
+                $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My', 'CurrentUser')
+                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                try {
+                    $store.Add($cert)
+                    $importedForSign = $true
+                }
+                finally {
+                    $store.Close()
+                }
+            }
+        }
+
+        # 1. Try signtool.exe if available (best RFC 3161 timestamping)
+        $signtool = $null
+        $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+        if ($cmd) { $signtool = $cmd.Source }
+        else {
+            $kitsBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+            if (Test-Path -LiteralPath $kitsBin) {
+                $cands = @(Get-ChildItem -LiteralPath $kitsBin -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
+                    Where-Object { $_.FullName -match '\\x64\\' } |
+                    Sort-Object FullName -Descending)
+                if ($cands.Count -gt 0) { $signtool = $cands[0].FullName }
+            }
+        }
+
+        $effectiveTs = $Timestamp
+        if ($signtool) {
+            Write-Log "Using signtool: $signtool" 'Debug'
+            $tsCandidates = @($Timestamp)
+            if ($Timestamp -match '^https://(.+)$') {
+                $tsCandidates += ('http://' + $Matches[1])
+            }
+            foreach ($tsUrl in $tsCandidates) {
+                if ($tsUrl -ne $Timestamp) {
+                    Write-Log "Windows signtool/Authenticode rejects HTTPS timestamp URLs ($Timestamp); retrying with HTTP TSA endpoint ($tsUrl)." 'Warning'
+                    $effectiveTs = $tsUrl
+                }
+                $stArgs = New-Object System.Collections.Generic.List[string]
+                $stArgs.Add('sign'); $stArgs.Add('/fd'); $stArgs.Add('SHA256')
+                if ($tsUrl) {
+                    $stArgs.Add('/tr'); $stArgs.Add($tsUrl); $stArgs.Add('/td'); $stArgs.Add('SHA256')
+                }
+                if ($fromLocalMachine) {
+                    $stArgs.Add('/sm')
+                }
+                $stArgs.Add('/sha1'); $stArgs.Add($signThumb)
+                $stArgs.Add($TargetExe)
+                $code = Invoke-Native $signtool $stArgs.ToArray() (Split-Path -Parent $TargetExe)
+                if ($code -eq 0) {
+                    $signed = $true
+                    $timestamped = [bool]$tsUrl
+                    Write-Log 'Binary successfully signed with signtool.'
+                    break
+                }
+            }
+            if (-not $signed) {
+                Write-Log "signtool failed (exit code $code), attempting fallback to Set-AuthenticodeSignature..." 'Warning'
+            }
+        }
+
+        if (-not $signed) {
+            try {
+                if ($effectiveTs -match '^https://(.+)$') {
+                    $httpTs = 'http://' + $Matches[1]
+                    Write-Log "Set-AuthenticodeSignature does not support HTTPS timestamp URLs ($effectiveTs); using HTTP TSA endpoint ($httpTs)." 'Warning'
+                    $effectiveTs = $httpTs
+                }
+                $signArgs = @{
+                    FilePath      = $TargetExe
+                    Certificate   = $cert
+                    HashAlgorithm = 'SHA256'
+                }
+                if ($effectiveTs) { $signArgs.TimestampServer = $effectiveTs }
+                $sigResult = Set-AuthenticodeSignature @signArgs
+                if ($sigResult.Status -eq 'Valid' -or $sigResult.Status -eq 'UnknownError') {
+                    $signed = $true
+                    $timestamped = [bool]($effectiveTs -and $sigResult.TimeStamperCertificate)
+                    Write-Log "Binary signed with Set-AuthenticodeSignature (Status: $($sigResult.Status))."
+                }
+                else {
+                    Write-Log "Set-AuthenticodeSignature returned status: $($sigResult.Status) - $($sigResult.StatusMessage)" 'Warning'
+                }
+            }
+            catch {
+                Stop-Build 'PWX5001' "Code signing failed: $($_.Exception.Message)"
+            }
+        }
+    }
+    finally {
+        if ($importedForSign -and $signThumb) {
+            Remove-Item -LiteralPath (Join-Path 'Cert:\CurrentUser\My' $signThumb) -DeleteKey -Force -ErrorAction SilentlyContinue
+        }
+        if ($CertFile -and $cert -and ($cert -is [System.IDisposable])) {
+            $cert.Dispose()
         }
     }
 
-    if (-not $signed) {
-        try {
-            $signArgs = @{
-                FilePath      = $TargetExe
-                Certificate   = $cert
-                HashAlgorithm = 'SHA256'
-            }
-            if ($Timestamp) { $signArgs.TimestampServer = $Timestamp }
-            $sigResult = Set-AuthenticodeSignature @signArgs
-            if ($sigResult.Status -eq 'Valid' -or $sigResult.Status -eq 'UnknownError') {
-                Write-Log "Binary signed with Set-AuthenticodeSignature (Status: $($sigResult.Status))."
-            }
-            else {
-                Write-Log "Set-AuthenticodeSignature returned status: $($sigResult.Status) - $($sigResult.StatusMessage)" 'Warning'
-            }
-        }
-        catch {
-            Stop-Build 'PWX5001' "Code signing failed: $($_.Exception.Message)"
-        }
-    }
+    return [pscustomobject]@{ Signed = $signed; Timestamped = $timestamped }
 }
 
 # ---------------------------------------------------------------- Payload Protection (v1.8.0)
@@ -256,6 +357,7 @@ function Protect-PwXPayload {
     # Key Protection: If BindMachine, protect key via Windows DPAPI (CurrentUser)
     $keyBytes = $aes.Key
     if ($BindMachine) {
+        Add-Type -AssemblyName System.Security
         $entropy = [System.Text.Encoding]::UTF8.GetBytes("PwX-Machine-Binding-Entropy-v1.8.0")
         $keyBytes = [System.Security.Cryptography.ProtectedData]::Protect(
             $keyBytes,
@@ -397,12 +499,12 @@ function Repair-NuGetSources {
 # ---------------------------------------------------------------- Main build pipeline
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $workDir = $null
-$result = [ordered]@{ Success = $false; OutputPath = $null; Target = $Target; Duration = $null; OutputSize = 0; LogPath = $null; Diagnostics = $script:Diags }
+$result = [ordered]@{ Success = $false; OutputPath = $null; Target = $Target; Mode = $Mode; Signed = $false; Timestamped = $false; Duration = $null; OutputSize = 0; LogPath = $null; Diagnostics = $script:Diags }
 $script:SrcPath = $Source
 
 try {
     # Logging setup: use repo artifacts/logs in development, or %LOCALAPPDATA%/pwxe/logs in installed environments
-    if (-not $LogPath) {
+    if (-not $LogPath -or [string]::IsNullOrWhiteSpace($LogPath)) {
         $devGit = Join-Path $script:Root '.git'
         if (Test-Path -LiteralPath $devGit) {
             $LogPath = Join-Path $script:Root ('artifacts\logs\build-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
@@ -415,6 +517,14 @@ try {
             $LogPath = Join-Path $baseLogDir ('build-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
         }
     }
+    else {
+        try {
+            $LogPath = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LogPath)
+        }
+        catch {
+            Write-Verbose "Could not resolve LogPath '$LogPath': $($_.Exception.Message)"
+        }
+    }
     try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LogPath) | Out-Null
     } catch {
@@ -425,16 +535,51 @@ try {
     $result.LogPath = $LogPath
     Write-Log "PwX Build Engine starting. Target=$Target Mode=$Mode Runtime=$RuntimeMode"
 
+    # 0) Parameter combination validation (fail fast before touching output paths)
+    if ($BindToMachine -and -not $EncryptPayload) {
+        Stop-Build 'PWX1010' '-BindToMachine requires -EncryptPayload.'
+    }
+    if ($Target -eq 'PS7' -and ($InProcess -or $HostMode -eq 'InProcess')) {
+        Stop-Build 'PWX1011' '-InProcess and -HostMode InProcess are only supported with -Target PS51.'
+    }
+    if ($Target -eq 'PS51') {
+        $badPs51 = New-Object System.Collections.Generic.List[string]
+        if ($SingleFile) { $badPs51.Add('-SingleFile') }
+        if ($EnableTrim) { $badPs51.Add('-EnableTrim') }
+        if ($EnableUpx) { $badPs51.Add('-EnableUpx') }
+        if ($RuntimeMode -eq 'FrameworkDependent') { $badPs51.Add('-RuntimeMode FrameworkDependent') }
+        if ($badPs51.Count -gt 0) {
+            Stop-Build 'PWX1012' ("Option(s) only supported with -Target PS7: " + ($badPs51 -join ', ') + '.')
+        }
+    }
+    if ($EnableTrim -and $RuntimeMode -ne 'SelfContained') {
+        Stop-Build 'PWX3007' '-EnableTrim can only be used with -RuntimeMode SelfContained. Note: Trimming is experimental for PowerShell SDK.'
+    }
+    if ($EnableUpx -and $SingleFile) {
+        Stop-Build 'PWX1013' '-EnableUpx cannot be used with -SingleFile (UPX corrupts .NET single-file bundles).'
+    }
+
     # 1) Source validation
-    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { Stop-Build 'PWX1001' "Source file not found: $Source" }
+    if ([string]::IsNullOrWhiteSpace($Source) -or -not (Test-Path -LiteralPath $Source -PathType Leaf -ErrorAction SilentlyContinue)) { Stop-Build 'PWX1001' "Source file not found: $Source" }
     $src = (Resolve-Path -LiteralPath $Source).ProviderPath
     $script:SrcPath = $src
     if ([IO.Path]::GetExtension($src) -ne '.ps1') { Add-Diag 'Warning' 'PWX1002' 'Source file extension is not .ps1.' }
 
     # 2) Output path resolution
-    if (-not $Output) { $Output = [IO.Path]::ChangeExtension($src, '.exe') }
+    if ([string]::IsNullOrWhiteSpace($Output)) { $Output = [IO.Path]::ChangeExtension($src, '.exe') }
+    try {
+        $Output = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
+    }
+    catch {
+        Stop-Build 'PWX1005' "Output path is invalid: $Output"
+    }
     if (-not [IO.Path]::GetExtension($Output)) { $Output += '.exe' }
-    $Output = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($Output)) { $Output } else { Join-Path (Get-Location).ProviderPath $Output }))
+    try {
+        $Output = [IO.Path]::GetFullPath($Output)
+    }
+    catch {
+        Stop-Build 'PWX1005' "Output path is invalid: $Output"
+    }
     if ($Output -ieq $src) { Stop-Build 'PWX1004' 'Output path cannot be identical to source file.' }
     $outDir = Split-Path -Parent $Output
     try {
@@ -452,7 +597,7 @@ try {
     if (-not $ProductName) { $ProductName = $baseName }
     $iconFull = $null
     if ($Icon) {
-        if (-not (Test-Path -LiteralPath $Icon -PathType Leaf)) { Stop-Build 'PWX1008' "Icon file not found: $Icon" }
+        if ([string]::IsNullOrWhiteSpace($Icon) -or -not (Test-Path -LiteralPath $Icon -PathType Leaf -ErrorAction SilentlyContinue)) { Stop-Build 'PWX1008' "Icon file not found: $Icon" }
         $iconFull = (Resolve-Path -LiteralPath $Icon).ProviderPath
         $hdr = [IO.File]::ReadAllBytes($iconFull)
         if ($hdr.Length -lt 6 -or $hdr[0] -ne 0 -or $hdr[1] -ne 0 -or $hdr[2] -ne 1 -or $hdr[3] -ne 0) { Stop-Build 'PWX1009' 'Icon file is not a valid .ico file.' }
@@ -507,9 +652,6 @@ try {
 
     if ($Target -eq 'PS7') {
         # ------------------------------------------------ PowerShell 7 backend
-        if ($EnableTrim -and $RuntimeMode -ne 'SelfContained') {
-            Stop-Build 'PWX3007' '-EnableTrim can only be used with -RuntimeMode SelfContained. Note: Trimming is experimental for PowerShell SDK.'
-        }
         if ($RuntimeMode -eq 'FrameworkDependent') {
             $needs = if ($Mode -eq 'Gui') { '.NET 8 Desktop Runtime (Microsoft.WindowsDesktop.App 8.x)' } else { '.NET 8 Runtime (Microsoft.NETCore.App 8.x)' }
             Write-Log "WARNING: FrameworkDependent output requires $needs on target machine. pwsh is not required; PowerShell engine is included." 'Warning'
@@ -614,7 +756,6 @@ try {
         if ($EnableUpx) {
             $upx = Get-Command upx -ErrorAction SilentlyContinue
             if (-not $upx) { Write-Log 'UPX not found; compression skipped.' 'Warning' }
-            elseif ($SingleFile) { Write-Log 'UPX skipped: single-file packages may become corrupted with UPX.' 'Warning' }
             else {
                 $exeToCompress = Join-Path $distDir ($baseName + '.exe')
                 Write-Log "Applying UPX compression: $exeToCompress"
@@ -652,6 +793,7 @@ using System.Reflection;
         if ($Utf8 -or $Unicode) { $rsp.Add('/utf8output'); $rsp.Add('/define:PWX_UTF8_OUTPUT') }
         if ($NoOutput) { $rsp.Add('/define:PWX_NO_OUTPUT') }
         if ($gui) { $rsp.Add('/define:PWX_GUI') }
+        if ($TestHooks) { $rsp.Add('/define:PWX_TESTHOOKS') }
         if ($EncryptPayload) {
             $rsp.Add('/define:PWX_ENCRYPTED_PAYLOAD')
             $rsp.Add('/r:System.Security.dll')
@@ -695,7 +837,11 @@ using System.Reflection;
 
     # 9) Optional Authenticode code signing
     if ($CertificateThumbprint -or $CertificateFile) {
-        Invoke-CodeSign $finalExe $CertificateThumbprint $CertificateFile $CertificatePassword $TimestampServer
+        $signOutcome = Invoke-CodeSign $finalExe $CertificateThumbprint $CertificateFile $CertificatePassword $TimestampServer
+        if ($signOutcome) {
+            $result.Signed = [bool]$signOutcome.Signed
+            $result.Timestamped = [bool]$signOutcome.Timestamped
+        }
     }
 
     $result.Success = $true

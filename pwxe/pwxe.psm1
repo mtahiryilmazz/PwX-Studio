@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     .SYNOPSIS
         pwxe - Modern, ultra-hizli ve bagimsiz PowerShell'den EXE'ye donusturme motoru (PwX Build Engine).
@@ -9,6 +9,20 @@
 
 $script:EngineBuildScript = Join-Path $PSScriptRoot 'scripts\PwX-Build.ps1'
 $script:EngineCheckScript = Join-Path $PSScriptRoot 'scripts\Check-Environment.ps1'
+
+function Resolve-PwxeInputPath {
+    param(
+        [string]$Path,
+        [System.Management.Automation.SessionState]$SessionState = $ExecutionContext.SessionState
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    try {
+        return $SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    }
+    catch {
+        return $Path
+    }
+}
 
 function Invoke-Pwxe {
     [CmdletBinding()]
@@ -30,6 +44,7 @@ function Invoke-Pwxe {
         [string]$Mode = 'Console',
 
         [Parameter()]
+        [Alias('RuntimeMode')]
         [ValidateSet('SelfContained', 'FrameworkDependent')]
         [string]$Runtime = 'SelfContained',
 
@@ -44,6 +59,7 @@ function Invoke-Pwxe {
         [string]$Icon,
 
         [Parameter()]
+        [Alias('ProductName')]
         [string]$Title,
 
         [Parameter()]
@@ -56,10 +72,25 @@ function Invoke-Pwxe {
         [string]$FileVersion = '1.0.0.0',
 
         [Parameter()]
-        [string]$ProductVersion = '1.0.0.0',
+        [string]$ProductVersion,
 
         [Parameter()]
         [switch]$Force,
+
+        [Parameter()]
+        [string]$PsSdkVersion = '7.4.7',
+
+        [Parameter()]
+        [string]$Framework = 'net8.0',
+
+        [Parameter()]
+        [string]$LogPath,
+
+        [Parameter()]
+        [switch]$KeepTemp,
+
+        [Parameter()]
+        [switch]$TestHooks,
 
         [Parameter()]
         [switch]$EnableTrim,
@@ -81,10 +112,10 @@ function Invoke-Pwxe {
         [string]$CertificateFile,
 
         [Parameter()]
-        [string]$CertificatePassword,
+        [object]$CertificatePassword,
 
         [Parameter()]
-        [string]$TimestampServer = 'http://timestamp.digicert.com',
+        [string]$TimestampServer = 'https://timestamp.digicert.com',
 
         [bool]$Admin = $false,
         [bool]$Utf8 = $true,
@@ -105,34 +136,33 @@ function Invoke-Pwxe {
             throw "pwxe build script not found: $script:EngineBuildScript"
         }
 
-        $resolvedSource = (Resolve-Path -LiteralPath $Source).Path
-        $resolvedOutput = $Output
-        if (-not $resolvedOutput) {
-            $sourceDir = [System.IO.Path]::GetDirectoryName($resolvedSource)
-            $sourceBase = [System.IO.Path]::GetFileNameWithoutExtension($resolvedSource)
-            $resolvedOutput = Join-Path $sourceDir ($sourceBase + '.exe')
-        }
+        $resolvedSource = Resolve-PwxeInputPath $Source $PSCmdlet.SessionState
 
         $bArgs = @{
             Source = $resolvedSource
-            Output = [System.IO.Path]::GetFullPath($resolvedOutput)
             Target = $Target
             Mode   = $Mode
             Force  = $Force.IsPresent
         }
 
-        if ($Icon) { $bArgs.Icon = (Resolve-Path -LiteralPath $Icon).Path }
+        if ($Output) { $bArgs.Output = Resolve-PwxeInputPath $Output $PSCmdlet.SessionState }
+        if ($Icon) { $bArgs.Icon = Resolve-PwxeInputPath $Icon $PSCmdlet.SessionState }
         if ($Title) { $bArgs.ProductName = $Title }
         if ($Description) { $bArgs.Description = $Description }
         if ($CompanyName) { $bArgs.CompanyName = $CompanyName }
         if ($FileVersion) { $bArgs.FileVersion = $FileVersion }
         if ($ProductVersion) { $bArgs.ProductVersion = $ProductVersion }
+        if ($PsSdkVersion) { $bArgs.PsSdkVersion = $PsSdkVersion }
+        if ($Framework) { $bArgs.Framework = $Framework }
+        if ($LogPath) { $bArgs.LogPath = Resolve-PwxeInputPath $LogPath $PSCmdlet.SessionState }
+        if ($KeepTemp.IsPresent) { $bArgs.KeepTemp = $true }
+        if ($TestHooks.IsPresent) { $bArgs.TestHooks = $true }
         $bArgs.Admin = $Admin
         $bArgs.ExecutionLevel = $ExecutionLevel
         if ($CertificateThumbprint) { $bArgs.CertificateThumbprint = $CertificateThumbprint }
-        if ($CertificateFile) { $bArgs.CertificateFile = $CertificateFile }
-        if ($CertificatePassword) { $bArgs.CertificatePassword = $CertificatePassword }
-        if ($TimestampServer) { $bArgs.TimestampServer = $TimestampServer }
+        if ($CertificateFile) { $bArgs.CertificateFile = Resolve-PwxeInputPath $CertificateFile $PSCmdlet.SessionState }
+        if ($null -ne $CertificatePassword) { $bArgs.CertificatePassword = $CertificatePassword }
+        if ($PSBoundParameters.ContainsKey('TimestampServer') -or $TimestampServer) { $bArgs.TimestampServer = $TimestampServer }
         $bArgs.Utf8 = $Utf8
         $bArgs.Unicode = $Unicode
         $bArgs.Dpi = $Dpi
@@ -146,13 +176,13 @@ function Invoke-Pwxe {
         if ($HostMode) { $bArgs.HostMode = $HostMode }
         if ($InProcess.IsPresent) { $bArgs.InProcess = $true }
 
-        if ($Target -eq 'PS7') {
+        if ($PSBoundParameters.ContainsKey('Runtime') -or $PSBoundParameters.ContainsKey('RuntimeMode')) {
             $bArgs.RuntimeMode = $Runtime
-            if ($SingleFile.IsPresent) { $bArgs.SingleFile = $true }
-            if ($EnableTrim.IsPresent) { $bArgs.EnableTrim = $true }
-            if ($EnableUpx.IsPresent) { $bArgs.EnableUpx = $true }
-            if ($AutoInstallPrereqs.IsPresent) { $bArgs.AutoInstallPrereqs = $true }
         }
+        if ($SingleFile.IsPresent) { $bArgs.SingleFile = $true }
+        if ($EnableTrim.IsPresent) { $bArgs.EnableTrim = $true }
+        if ($EnableUpx.IsPresent) { $bArgs.EnableUpx = $true }
+        if ($AutoInstallPrereqs.IsPresent) { $bArgs.AutoInstallPrereqs = $true }
 
         & $script:EngineBuildScript @bArgs
     }
