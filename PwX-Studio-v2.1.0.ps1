@@ -118,8 +118,8 @@ function Convert-ToIco([string]$srcPath, [string]$dstPath) {
             $g.CompositingMode    = [System.Drawing.Drawing2D.CompositingMode]::SourceOver
             $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
             $g.InterpolationMode  = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-            $g.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-            $g.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $g.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $g.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
 
             $scale = [Math]::Min([double]$s / [double]$img.Width, [double]$s / [double]$img.Height)
             $w = [int][Math]::Max(1, [Math]::Round($img.Width * $scale))
@@ -175,7 +175,7 @@ function Convert-TrQuery([string]$q) {
 
     $rawWords = $lowerTr -split '\s+' | Where-Object { $_ }
     $mappedWords = New-Object System.Collections.Generic.List[string]
-    $hasUnmappedTurkish = $false
+    $hasUnmappedWord = $false
 
     foreach ($raw in $rawWords) {
         $w = $raw
@@ -187,18 +187,16 @@ function Convert-TrQuery([string]$q) {
                 [void]$mappedWords.Add($TrMap[$trimmed])
             } else {
                 [void]$mappedWords.Add($w)
-                if ($w -match '[çğıöşü]' -or ($w.Length -ge 2 -and $w -notmatch '^[a-z0-9\-]+$')) {
-                    $hasUnmappedTurkish = $true
-                }
+                $hasUnmappedWord = $true
             }
         }
     }
 
     $result = ($mappedWords -join ' ')
 
-    if ($hasUnmappedTurkish) {
+    if ($hasUnmappedWord) {
         try {
-            $url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=tr&tl=en&dt=t&q=" + [uri]::EscapeDataString($trimmedInput)
+            $url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + [uri]::EscapeDataString($trimmedInput)
             $wc = New-Object System.Net.WebClient
             $wc.Encoding = [System.Text.Encoding]::UTF8
             $wc.Headers['User-Agent'] = 'PwX-Studio/2.1'
