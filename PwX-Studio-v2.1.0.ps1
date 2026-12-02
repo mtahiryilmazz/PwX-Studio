@@ -110,20 +110,30 @@ function Convert-ToIco([string]$srcPath, [string]$dstPath) {
     $img = [System.Drawing.Image]::FromStream($ms0)
     try {
         $frames = @()
-        foreach ($s in 256, 48, 32, 16) {
+        foreach ($s in @(256, 128, 64, 48, 32, 16)) {
             $bmp = New-Object System.Drawing.Bitmap $s, $s, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $bmp.SetResolution(96, 96)
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.Clear([System.Drawing.Color]::Transparent)
-            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-            $g.SmoothingMode     = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-            $g.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-            $scale = [Math]::Min($s / $img.Width, $s / $img.Height)
+            $g.CompositingMode    = [System.Drawing.Drawing2D.CompositingMode]::SourceOver
+            $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+            $g.InterpolationMode  = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $g.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+            $g.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+
+            $scale = [Math]::Min([double]$s / [double]$img.Width, [double]$s / [double]$img.Height)
             $w = [int][Math]::Max(1, [Math]::Round($img.Width * $scale))
             $h = [int][Math]::Max(1, [Math]::Round($img.Height * $scale))
-            $x = [int](($s - $w) / 2)
-            $y = [int](($s - $h) / 2)
-            $g.DrawImage($img, $x, $y, $w, $h)
+            $x = [int][Math]::Floor(([double]$s - $w) / 2.0)
+            $y = [int][Math]::Floor(([double]$s - $h) / 2.0)
+
+            $attr = New-Object System.Drawing.Imaging.ImageAttributes
+            $attr.SetWrapMode([System.Drawing.Drawing2D.WrapMode]::TileFlipXY)
+            $destRect = New-Object System.Drawing.Rectangle $x, $y, $w, $h
+            $g.DrawImage($img, $destRect, 0, 0, $img.Width, $img.Height, [System.Drawing.GraphicsUnit]::Pixel, $attr)
+            $attr.Dispose()
             $g.Dispose()
+
             $ms = New-Object System.IO.MemoryStream
             $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
             $frames += , @{ Size = $s; Data = $ms.ToArray() }
@@ -152,23 +162,59 @@ function Convert-ToIco([string]$srcPath, [string]$dstPath) {
     finally { $img.Dispose(); $ms0.Dispose() }
 }
 
+$script:TrTranslationCache = @{}
+
 function Convert-TrQuery([string]$q) {
-    $rawWords = $q.Trim().ToLower($trCulture) -split '\s+' | Where-Object { $_ }
-    $out = foreach ($raw in $rawWords) {
+    $trimmedInput = $q.Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmedInput)) { return '' }
+
+    $lowerTr = $trimmedInput.ToLower($trCulture)
+    if ($script:TrTranslationCache.ContainsKey($lowerTr)) {
+        return $script:TrTranslationCache[$lowerTr]
+    }
+
+    $rawWords = $lowerTr -split '\s+' | Where-Object { $_ }
+    $mappedWords = New-Object System.Collections.Generic.List[string]
+    $hasUnmappedTurkish = $false
+
+    foreach ($raw in $rawWords) {
         $w = $raw
-        if ($TrMap.ContainsKey($w)) { 
-            $TrMap[$w] 
+        if ($TrMap.ContainsKey($w)) {
+            [void]$mappedWords.Add($TrMap[$w])
         } else {
-            # Çoğul ve yönelme eklerini temizleyerek kök ara
             $trimmed = $w -replace '(ler|lar|nin|nın|nun|nün|ye|ya|de|da|den|dan|i|ı|u|ü)$', ''
             if ($trimmed -and $TrMap.ContainsKey($trimmed)) {
-                $TrMap[$trimmed]
+                [void]$mappedWords.Add($TrMap[$trimmed])
             } else {
-                $w
+                [void]$mappedWords.Add($w)
+                if ($w -match '[çğıöşü]' -or ($w.Length -ge 2 -and $w -notmatch '^[a-z0-9\-]+$')) {
+                    $hasUnmappedTurkish = $true
+                }
             }
         }
     }
-    return ($out -join ' ')
+
+    $result = ($mappedWords -join ' ')
+
+    if ($hasUnmappedTurkish) {
+        try {
+            $url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=tr&tl=en&dt=t&q=" + [uri]::EscapeDataString($trimmedInput)
+            $wc = New-Object System.Net.WebClient
+            $wc.Encoding = [System.Text.Encoding]::UTF8
+            $wc.Headers['User-Agent'] = 'PwX-Studio/2.1'
+            $rawJson = $wc.DownloadString($url)
+            $parsed = $rawJson | ConvertFrom-Json
+            if ($parsed -and $parsed[0] -and $parsed[0][0] -and $parsed[0][0][0]) {
+                $autoEn = ([string]$parsed[0][0][0]).Trim().ToLowerInvariant()
+                if (-not [string]::IsNullOrWhiteSpace($autoEn)) {
+                    $result = $autoEn
+                }
+            }
+        } catch {}
+    }
+
+    $script:TrTranslationCache[$lowerTr] = $result
+    return $result
 }
 
 function Search-Icons([string]$query, [int]$sourceIndex) {
@@ -1044,7 +1090,7 @@ function Set-WindowFitToWorkArea {
                                 </Grid.ColumnDefinitions>
                                 <TextBox x:Name="TxtLogo" Grid.Column="0" Height="38" ToolTip="Uygulama simgesi olarak gömülecek görseli seçin."/>
                                 <Button x:Name="BtnLogoBrowse" Grid.Column="2" Content="🖼️ Dosyadan Seç" Height="38" Padding="12,0"/>
-                                <Button x:Name="BtnWebSearch" Grid.Column="4" Content="🌐 Web'den İkon Ara" Height="38" Padding="12,0"/>
+                                <Button x:Name="BtnWebSearch" Grid.Column="4" Content="🌐 İkon Stüdyo" Height="38" Padding="12,0"/>
                             </Grid>
                             <TextBlock x:Name="LblIconHint" Text="Seçilen PNG/JPG görseller derleme anında otomatik olarak 256x256 ICO formatına dönüştürülür." FontSize="11" Foreground="{DynamicResource SubTextBrush}"/>
                         </StackPanel>
@@ -1646,7 +1692,7 @@ function Set-AppLanguage([string]$lang) {
         if ($lblIconFile) { $lblIconFile.Text = "Image File (PNG, JPG, BMP, ICO):" }
         if ($txtLogo) { $txtLogo.ToolTip = "Select image to embed as application icon." }
         if ($btnLogoBrowse) { $btnLogoBrowse.Content = "🖼️ Browse File" }
-        if ($btnWebSearch) { $btnWebSearch.Content = "🌐 Search Web Icon" }
+        if ($btnWebSearch) { $btnWebSearch.Content = "🌐 Icon Studio" }
         if ($lblIconHint) { $lblIconHint.Text = "Selected PNG/JPG images are automatically converted to 256x256 ICO format during build." }
         if ($txtNoIcon) { $txtNoIcon.Text = "NO ICON" }
         if ($lblPreview) { $lblPreview.Text = "Preview" }
@@ -1785,7 +1831,7 @@ function Set-AppLanguage([string]$lang) {
         if ($lblIconFile) { $lblIconFile.Text = "Görsel Dosyası (PNG, JPG, BMP, ICO):" }
         if ($txtLogo) { $txtLogo.ToolTip = "Uygulama simgesi olarak gömülecek görseli seçin." }
         if ($btnLogoBrowse) { $btnLogoBrowse.Content = "🖼️ Dosyadan Seç" }
-        if ($btnWebSearch) { $btnWebSearch.Content = "🌐 Web'den İkon Ara" }
+        if ($btnWebSearch) { $btnWebSearch.Content = "🌐 İkon Stüdyo" }
         if ($lblIconHint) { $lblIconHint.Text = "Seçilen PNG/JPG görseller derleme anında otomatik olarak 256x256 ICO formatına dönüştürülür." }
         if ($txtNoIcon) { $txtNoIcon.Text = "SİMGE YOK" }
         if ($lblPreview) { $lblPreview.Text = "Önizleme" }
@@ -2278,27 +2324,31 @@ Update-SignUI
 # ------------------------------------------------------------------
 
 function Open-FluentIconDialog {
-    $isDark = ($script:currentTheme -eq 'Koyu')
-    $dlgBg = if ($isDark) { "#202020" } else { "#F4F4F6" }
-    $dlgCard = if ($isDark) { "#262626" } else { "#FFFFFF" }
-    $dlgBorder = if ($isDark) { "#333333" } else { "#E2E5E9" }
-    $dlgText = if ($isDark) { "#FFFFFF" } else { "#1A1D20" }
-    $dlgSubText = if ($isDark) { "#CCCCCC" } else { "#606873" }
-    $dlgInputBg = if ($isDark) { "#1C1C1C" } else { "#F8F9FA" }
-    $dlgInputBorder = if ($isDark) { "#383838" } else { "#D0D5DD" }
-    $dlgBtnBg = if ($isDark) { "#333333" } else { "#F2F4F7" }
-    $dlgBtnBorder = if ($isDark) { "#3D3D3D" } else { "#D0D5DD" }
-    $dlgBtnText = if ($isDark) { "#FFFFFF" } else { "#1A1D20" }
-    $dlgStatusBg = if ($isDark) { "#1A1A1A" } else { "#EBF5FB" }
-    $dlgStatusText = if ($isDark) { "#38BDF8" } else { "#0078D4" }
+    $isEn = ($script:currentLanguage -eq 'EN')
+    $pal = $script:PS1StilPalettes[$script:currentTheme]
+    if ($null -eq $pal) { $pal = $script:PS1StilPalettes['Dark'] }
+    $dlgBg          = [string]$pal.WinBg
+    $dlgCard        = [string]$pal.Surface
+    $dlgBorder      = [string]$pal.Border
+    $dlgText        = [string]$pal.Text
+    $dlgSubText     = [string]$pal.SubText
+    $dlgInputBg     = [string]$pal.Elevated
+    $dlgInputBorder = [string]$pal.Border
+    $dlgBtnBg       = [string]$pal.Elevated
+    $dlgBtnBorder   = [string]$pal.Border
+    $dlgBtnText     = [string]$pal.Text
+    $dlgStatusBg    = [string]$pal.WinBg
+    $dlgStatusText  = [string]$pal.Accent
+    $dlgTitle       = if ($isEn) { "Icon Studio - PwX Studio" } else { "İkon Stüdyo - PwX Studio" }
 
     [xml]$dlgXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Web'den İkon Ara - PwX Studio"
-        Height="720" Width="960" MinHeight="620" MinWidth="860"
+        Title="$dlgTitle"
+        Height="740" Width="960" MinHeight="640" MinWidth="860"
         WindowStartupLocation="CenterOwner"
-        Background="$dlgBg" Foreground="$dlgText" FontFamily="Segoe UI Variable Display, Segoe UI, sans-serif">
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Foreground="$dlgText" FontFamily="Segoe UI Variable Display, Segoe UI, sans-serif">
 
     <Window.Resources>
         <Style TargetType="Button">
@@ -2464,7 +2514,37 @@ function Open-FluentIconDialog {
         </Style>
     </Window.Resources>
 
-    <Grid Margin="16">
+    <Border Margin="10" Background="$dlgBg" BorderBrush="$dlgBorder" BorderThickness="1.5" CornerRadius="12" ClipToBounds="True">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="36"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <Border x:Name="DlgTitleBar" Grid.Row="0" Background="$dlgCard" BorderBrush="$dlgBorder" BorderThickness="0,0,0,1" CornerRadius="12,12,0,0" ClipToBounds="True">
+                <Grid>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
+                        <Border Width="8" Height="8" CornerRadius="4" Background="$dlgStatusText" VerticalAlignment="Center"/>
+                        <TextBlock Text="$dlgTitle" FontSize="12" FontWeight="Bold" Foreground="$dlgText" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <Button x:Name="DlgBtnClose" Width="38" Height="36" Padding="0" HorizontalAlignment="Right" Background="Transparent" BorderThickness="0" Cursor="Hand" Focusable="False">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="b" Background="{TemplateBinding Background}" CornerRadius="0,12,0,0" ClipToBounds="True">
+                                    <Path Width="9" Height="9" Stretch="Uniform" Stroke="$dlgSubText" StrokeThickness="1.4" Data="M0,0 L9,9 M9,0 L0,9"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="b" Property="Background" Value="#DC2626"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                </Grid>
+            </Border>
+
+            <Grid Grid.Row="1" Margin="16">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -2564,15 +2644,20 @@ function Open-FluentIconDialog {
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="10" />
+                    <ColumnDefinition Width="8" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="8" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock x:Name="TxtSelectedIcon" Grid.Column="0" Text="Seçili ikon: -" VerticalAlignment="Center" FontSize="13" Foreground="$dlgText" TextTrimming="CharacterEllipsis"/>
-                <Button x:Name="BtnApply" Grid.Column="1" Content="✨ Seç ve İndir" Style="{StaticResource PrimaryBtn}" Height="36" Width="130" IsEnabled="False"/>
-                <Button x:Name="BtnCancel" Grid.Column="3" Content="İptal" Height="36" Width="80"/>
+                <Button x:Name="BtnDlgImageToIco" Grid.Column="1" Content="🔄 Görsel -> ICO" Height="36" Padding="12,0"/>
+                <Button x:Name="BtnApply" Grid.Column="3" Content="✨ Seç ve İndir" Style="{StaticResource PrimaryBtn}" Height="36" Width="130" IsEnabled="False"/>
+                <Button x:Name="BtnCancel" Grid.Column="5" Content="İptal" Height="36" Width="80"/>
             </Grid>
         </Border>
-    </Grid>
+            </Grid>
+        </Grid>
+    </Border>
 </Window>
 "@
 
@@ -2595,8 +2680,44 @@ function Open-FluentIconDialog {
     $txtPageInfo  = $dlgWindow.FindName('TxtPageInfo')
     $btnNextPage  = $dlgWindow.FindName('BtnNextPage')
     $txtSelectedIcon = $dlgWindow.FindName('TxtSelectedIcon')
-    $btnApply     = $dlgWindow.FindName('BtnApply')
-    $btnCancel    = $dlgWindow.FindName('BtnCancel')
+    $btnApply        = $dlgWindow.FindName('BtnApply')
+    $btnCancel       = $dlgWindow.FindName('BtnCancel')
+    $btnDlgImageToIco = $dlgWindow.FindName('BtnDlgImageToIco')
+    $dlgTb           = $dlgWindow.FindName('DlgTitleBar')
+    $dlgCloseBtn     = $dlgWindow.FindName('DlgBtnClose')
+    if ($null -ne $dlgTb) {
+        $dlgTb.Add_MouseLeftButtonDown({
+            param($s, $e)
+            $src = $e.OriginalSource
+            while ($null -ne $src) {
+                if ($src -is [System.Windows.Controls.Primitives.ButtonBase]) { return }
+                try { $src = [System.Windows.Media.VisualTreeHelper]::GetParent($src) } catch { $src = $null }
+            }
+            try { $dlgWindow.DragMove() } catch {}
+        })
+    }
+    if ($null -ne $dlgCloseBtn) { $dlgCloseBtn.Add_Click({ $dlgWindow.Close() }) }
+    if ($null -ne $btnDlgImageToIco) {
+        $btnDlgImageToIco.Add_Click({
+            try {
+                $dir = Join-Path $env:TEMP 'pwx_icons'
+                if (-not (Test-Path $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+                $uid = (Get-Date -Format 'yyyyMMdd_HHmmss') + '_' + (Get-Random -Minimum 100 -Maximum 999)
+                $ofd = New-Object System.Windows.Forms.OpenFileDialog
+                $ofd.Filter = "Images (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|All (*.*)|*.*"
+                $ofd.Title = if ($isEn) { "Select Image to Convert to ICO" } else { "ICO Formatına Dönüştürülecek Görseli Seçin" }
+                if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                    $icoPath = Join-Path $dir "custom_${uid}.ico"
+                    Convert-ToIco $ofd.FileName $icoPath
+                    $script:dlgPickedIconPath = $icoPath
+                    $script:dlgPickedIconName = [System.IO.Path]::GetFileName($icoPath)
+                    $dlgWindow.Close()
+                }
+            } catch {
+                $txtDlgStatus.Text = "ICO Error: $($_.Exception.Message)"
+            }
+        })
+    }
 
     # Sayfalama Değişkenleri (10 sütun x 5 satır = 50 ikon)
     $script:allFoundIcons = New-Object System.Collections.Generic.List[object]
