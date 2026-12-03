@@ -47,9 +47,10 @@ if ($DryRun) {
     Write-Host '=== PwX-Studio E2E Dry-Run Validation ===' -ForegroundColor Cyan
 
     # 1. AST Parse check across all tests/e2e/*.ps1 and *.psm1
-    $e2eFiles = @(Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -Include '*.ps1', '*.psm1' | Sort-Object FullName)
+    $e2eFiles = @(Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' } | Sort-Object FullName)
     $parseFailures = New-Object System.Collections.Generic.List[string]
     $bomFailures = New-Object System.Collections.Generic.List[string]
+    $nulFailures = New-Object System.Collections.Generic.List[string]
     $r4Failures = New-Object System.Collections.Generic.List[string]
     $forbidden = Get-R4ForbiddenPatterns
 
@@ -65,13 +66,17 @@ if ($DryRun) {
         if (-not (Test-Utf8Bom -FilePath $f.FullName)) {
             $bomFailures.Add($f.Name)
         }
+        $rawBytes = [System.IO.File]::ReadAllBytes($f.FullName)
+        if ($rawBytes -contains [byte]0) {
+            $nulFailures.Add($f.Name)
+        }
         $txt = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
         $urls = Get-RepoGitHubUrls -Text $txt
         foreach ($bad in $urls.Disallowed) {
             $r4Failures.Add("$($f.Name): Disallowed URL $bad")
         }
         foreach ($tok in $forbidden) {
-            if ($txt -match [regex]::Escape($tok)) {
+            if (Test-R4PatternHit -Text $txt -Token $tok) {
                 $r4Failures.Add("$($f.Name): Forbidden pattern matched (len=$($tok.Length))")
             }
         }
@@ -82,6 +87,9 @@ if ($DryRun) {
 
     Assert-Equal $bomFailures.Count 0 ("Files missing UTF-8 BOM in tests/e2e/:`n" + ($bomFailures -join "`n"))
     Write-Host ("[OK] UTF-8 BOM verified across {0} files" -f $e2eFiles.Count) -ForegroundColor Green
+
+    Assert-Equal $nulFailures.Count 0 ("Files containing NUL bytes in tests/e2e/:`n" + ($nulFailures -join "`n"))
+    Write-Host ("[OK] Zero NUL bytes verified across {0} files" -f $e2eFiles.Count) -ForegroundColor Green
 
     Assert-Equal $r4Failures.Count 0 ("R4 hygiene violations in tests/e2e/:`n" + ($r4Failures -join "`n"))
     Write-Host "[OK] Zero forbidden external references in tests/e2e/" -ForegroundColor Green
@@ -99,6 +107,13 @@ if ($DryRun) {
     Remove-E2EWorkspace -Path $tmpWs
     Assert-True (-not (Test-Path -LiteralPath $tmpWs)) 'Remove-E2EWorkspace failed'
     Assert-True ($forbidden.Count -ge 8) 'Get-R4ForbiddenPatterns self-check failed'
+    $trCulture = [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+    foreach ($tok in $forbidden) {
+        Assert-True (Test-R4PatternHit -Text $tok.ToLowerInvariant() -Token $tok) "Test-R4PatternHit missed invariant lower (len=$($tok.Length))"
+        Assert-True (Test-R4PatternHit -Text $tok.ToUpperInvariant() -Token $tok) "Test-R4PatternHit missed invariant upper (len=$($tok.Length))"
+        Assert-True (Test-R4PatternHit -Text $tok.ToUpper($trCulture) -Token $tok) "Test-R4PatternHit missed tr-TR upper (len=$($tok.Length))"
+        Assert-True (-not (Test-R4PatternHit -Text 'StringComparison.OrdinalIgnoreCase' -Token $tok)) "Test-R4PatternHit false positive (len=$($tok.Length))"
+    }
     Write-Host '[OK] Harness workspace/BOM/R4 self-checks passed' -ForegroundColor Green
 }
 
@@ -125,13 +140,16 @@ foreach ($k in $selectedTierKeys) {
     }
 }
 
+$wcOpts = [System.Management.Automation.WildcardOptions]::IgnoreCase -bor [System.Management.Automation.WildcardOptions]::CultureInvariant
+$rxOpts = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+$wc = if ($Filter) { [System.Management.Automation.WildcardPattern]::new("*$Filter*", $wcOpts) } else { $null }
 $filteredTests = @(foreach ($t in $allTests) {
     if (-not $Filter) {
         $t
     } else {
-        $matched = ($t.Id -like "*$Filter*") -or ($t.Area -like "*$Filter*") -or ($t.Name -like "*$Filter*")
+        $matched = $wc.IsMatch($t.Id) -or $wc.IsMatch($t.Area) -or $wc.IsMatch($t.Name)
         if (-not $matched) {
-            try { $matched = ($t.Id -match $Filter) -or ($t.Name -match $Filter) } catch {}
+            try { $matched = [regex]::IsMatch($t.Id, $Filter, $rxOpts) -or [regex]::IsMatch($t.Name, $Filter, $rxOpts) } catch {}
         }
         if ($matched) { $t }
     }
@@ -233,4 +251,3 @@ if ($failed -gt 0) {
     exit 1
 }
 exit 0
-                         

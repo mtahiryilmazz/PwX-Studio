@@ -808,7 +808,7 @@ $btnClose.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Contr
                     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
                     $txt = [System.IO.File]::ReadAllText($full, [System.Text.Encoding]::UTF8)
                     foreach ($tok in $forbidden) {
-                        if ($txt -match [regex]::Escape($tok)) {
+                        if (Test-R4PatternHit -Text $txt -Token $tok) {
                             $hits.Add("$rel matched token len=$($tok.Length)")
                         }
                     }
@@ -829,7 +829,7 @@ $btnClose.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Contr
                         $entryTxt = $sr.ReadToEnd()
                         $sr.Dispose()
                         foreach ($tok in $forbidden) {
-                            if ($entryTxt -match [regex]::Escape($tok)) {
+                            if (Test-R4PatternHit -Text $entryTxt -Token $tok) {
                                 $hits.Add("EmbeddedZIP/$($entry.FullName) matched token len=$($tok.Length)")
                             }
                         }
@@ -853,11 +853,11 @@ $btnClose.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Contr
                 $badFiles = New-Object System.Collections.Generic.List[string]
                 foreach ($f in $docFiles) {
                     foreach ($tok in $forbidden) {
-                        if ($f.Name -match [regex]::Escape($tok)) {
+                        if (Test-R4PatternHit -Text $f.Name -Token $tok) {
                             $badFiles.Add($f.FullName)
                         }
                     }
-                    if ($f.Name -match 'radar') {
+                    if ($f.Name.IndexOf('radar', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
                         $badFiles.Add($f.FullName)
                     }
                 }
@@ -880,7 +880,9 @@ $btnClose.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Contr
                     -not ($_.PSIsContainer -and $_.Name -in @('artifacts', 'bin', 'obj'))
                 } | ForEach-Object {
                     if ($_.PSIsContainer) {
-                        Get-ChildItem -LiteralPath $_.FullName -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.psm1' -and $_.FullName -notmatch '[\\/](artifacts|bin|obj)[\\/]' }
+                        Get-ChildItem -LiteralPath $_.FullName -Recurse -File | Where-Object {
+                            $_.Extension -in '.ps1', '.psm1' -and (-not [regex]::IsMatch($_.FullName, '[\\/](artifacts|bin|obj)[\\/]', ([System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)))
+                        }
                     } elseif ($_.Extension -in '.ps1', '.psm1') {
                         $_
                     }

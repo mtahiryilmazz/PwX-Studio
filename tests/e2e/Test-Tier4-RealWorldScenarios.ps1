@@ -241,7 +241,7 @@ Write-Output ('__PWX_JSON__' + (`$res | ConvertTo-Json -Depth 4 -Compress))
 
                     if ($rel -notlike 'tests/e2e/*' -and $rel -notlike 'tests\e2e\*') {
                         foreach ($tok in $forbidden) {
-                            if ($txt -match [regex]::Escape($tok)) {
+                            if (Test-R4PatternHit -Text $txt -Token $tok) {
                                 $issues.Add("Forbidden token in $rel (len=$($tok.Length))")
                             }
                         }

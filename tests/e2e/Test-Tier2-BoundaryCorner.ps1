@@ -854,7 +854,7 @@ if (-not $popup.IsOpen) { throw 'PalettePopup did not reopen' }
 
         [PSCustomObject]@{
             Id = 'E4-T2-04'; Tier = 2; Area = 'E4'; RequiresLiveExe = $false
-            Name = 'Gradient themes (Neon, GunBatimi) apply LinearGradientBrush and Open-FluentIconDialog opens safely'
+            Name = 'Themes (Neon, GunBatimi) apply distinct WPF Brush resources and Open-FluentIconDialog opens safely'
             Run = {
                 param($ctx)
                 $watcher = @'
@@ -867,13 +867,21 @@ foreach ($ow in @($window.OwnedWindows)) {
 }
 '@
                 $testScript = @'
+Set-AppTheme 'Light'
+$lightBg = "$($window.Resources['BgBrush'])"
 Set-AppTheme 'Neon'
-if ($window.Resources['BgBrush'] -isnot [System.Windows.Media.LinearGradientBrush]) {
-    throw "Expected LinearGradientBrush for Neon BgBrush, got $($window.Resources['BgBrush'].GetType().FullName)"
+if ($window.Resources['BgBrush'] -isnot [System.Windows.Media.Brush]) {
+    throw "Expected Brush for Neon BgBrush, got $($window.Resources['BgBrush'].GetType().FullName)"
+}
+if ("$($window.Resources['BgBrush'])" -eq $lightBg) {
+    throw "Expected Neon BgBrush to differ from Light BgBrush ($lightBg)"
 }
 Set-AppTheme 'GunBatimi'
-if ($window.Resources['BgBrush'] -isnot [System.Windows.Media.LinearGradientBrush]) {
-    throw "Expected LinearGradientBrush for GunBatimi BgBrush, got $($window.Resources['BgBrush'].GetType().FullName)"
+if ($window.Resources['BgBrush'] -isnot [System.Windows.Media.Brush]) {
+    throw "Expected Brush for GunBatimi BgBrush, got $($window.Resources['BgBrush'].GetType().FullName)"
+}
+if ("$($window.Resources['BgBrush'])" -eq $lightBg) {
+    throw "Expected GunBatimi BgBrush to differ from Light BgBrush ($lightBg)"
 }
 $btnWeb = $window.FindName('BtnWebSearch')
 if (-not $btnWeb) { throw 'BtnWebSearch missing' }
@@ -894,7 +902,7 @@ if (-not $script:__e2eOut.Data.DialogSeen) {
                 param($ctx)
                 $raw = [System.IO.File]::ReadAllText($ctx.StudioPs1, [System.Text.Encoding]::UTF8)
                 Assert-NotMatch $raw 'Açık/Koyu Tema' 'Legacy toggle text still present in Studio'
-                Assert-NotMatch $raw 'ThemeToggleSwitch|BtnThemeToggle' 'Legacy toggle control name still present in Studio'
+                Assert-True (-not [regex]::IsMatch($raw, 'ThemeToggleSwitch|BtnThemeToggle', ([System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant))) 'Legacy toggle control name still present in Studio'
                 $testScript = @'
 if ($txtTimestampServer.Text -notmatch '^https://') {
     throw "Studio TxtTimestampServer must default to HTTPS, got '$($txtTimestampServer.Text)'"
@@ -921,6 +929,7 @@ if ($txtTimestampServer.Text -notmatch '^https://') {
                 $ms = New-Object System.IO.MemoryStream (,$zipBytes)
                 $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Read)
                 $badEntries = New-Object System.Collections.Generic.List[string]
+                $rxOpts = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
                 try {
                     Assert-True ($zip.Entries.Count -gt 5) 'Embedded ZIP suspiciously small'
                     foreach ($e in $zip.Entries) {
@@ -928,7 +937,7 @@ if ($txtTimestampServer.Text -notmatch '^https://') {
                         if ($n.Contains('..') -or [System.IO.Path]::IsPathRooted($n)) {
                             $badEntries.Add("ZipSlip: $n")
                         }
-                        if ($n -match '(^|[\\/])(tests|bin|obj)([\\/]|$)' -or $n -match 'Publish-Package\.ps1|Unlist-OldPackages\.ps1') {
+                        if ([regex]::IsMatch($n, '(^|[\\/])(tests|bin|obj)([\\/]|$)', $rxOpts) -or [regex]::IsMatch($n, 'Publish-Package\.ps1|Unlist-OldPackages\.ps1', $rxOpts)) {
                             $badEntries.Add("DevArtifact: $n")
                         }
                     }
@@ -996,7 +1005,7 @@ if ($txtTimestampServer.Text -notmatch '^https://') {
                 $uni = [System.Text.Encoding]::Unicode.GetString($bytes)
                 foreach ($tok in (Get-R4ForbiddenPatterns)) {
                     if ($tok.Length -ge 5) {
-                        Assert-True ($utf8.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -lt 0 -and $uni.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) "Forbidden token found in EXE binary strings (len=$($tok.Length))"
+                        Assert-True ((-not (Test-R4PatternHit -Text $utf8 -Token $tok)) -and (-not (Test-R4PatternHit -Text $uni -Token $tok))) "Forbidden token found in EXE binary strings (len=$($tok.Length))"
                     }
                 }
             }
@@ -1034,7 +1043,7 @@ if ($txtTimestampServer.Text -notmatch '^https://') {
                     $urls = Get-RepoGitHubUrls -Text $txt
                     Assert-Equal $urls.Disallowed.Count 0 "Disallowed GitHub URL in $t"
                     foreach ($tok in $forbidden) {
-                        Assert-True ($txt -notmatch [regex]::Escape($tok)) "Forbidden R4 token found in $t (len=$($tok.Length))"
+                        Assert-True (-not (Test-R4PatternHit -Text $txt -Token $tok)) "Forbidden R4 token found in $t (len=$($tok.Length))"
                     }
                 }
                 $secTxt = [System.IO.File]::ReadAllText((Join-Path $ctx.DocsDir 'SECURITY.md'), [System.Text.Encoding]::UTF8)

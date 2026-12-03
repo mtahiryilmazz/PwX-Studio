@@ -17,7 +17,13 @@ function Resolve-PwxeInputPath {
     )
     if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
     try {
-        return $SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        $prov = $null
+        $drv = $null
+        $resolved = $SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$prov, [ref]$drv)
+        if ($prov -and $prov.Name -ne 'FileSystem') {
+            return $Path
+        }
+        return $resolved
     }
     catch {
         return $Path
@@ -128,7 +134,10 @@ function Invoke-Pwxe {
         [switch]$EncryptPayload,
         [switch]$BindToMachine,
         [ValidateSet('Subprocess', 'InProcess')][string]$HostMode = 'Subprocess',
-        [switch]$InProcess
+        [switch]$InProcess,
+        [string[]]$Assets,
+        [ValidateRange(0, 86400)][int]$Timeout = 0,
+        [ValidateSet('Caller', 'ExeDirectory', 'Temp')][string]$WorkingDirectoryPolicy = 'Caller'
     )
 
     process {
@@ -145,7 +154,14 @@ function Invoke-Pwxe {
             Force  = $Force.IsPresent
         }
 
-        if ($Output) { $bArgs.Output = Resolve-PwxeInputPath $Output $PSCmdlet.SessionState }
+        if ($PSBoundParameters.ContainsKey('Output')) {
+            if ($Output -match '[\\/]$' -or $Output -match '(^|[\\/])\.\.?$' -or $Output -match '^[^\\/:]+:(\.\.?|[\\/])?$') {
+                $bArgs.Output = $Output
+            }
+            else {
+                $bArgs.Output = Resolve-PwxeInputPath $Output $PSCmdlet.SessionState
+            }
+        }
         if ($Icon) { $bArgs.Icon = Resolve-PwxeInputPath $Icon $PSCmdlet.SessionState }
         if ($Title) { $bArgs.ProductName = $Title }
         if ($Description) { $bArgs.Description = $Description }
@@ -175,6 +191,11 @@ function Invoke-Pwxe {
         if ($BindToMachine.IsPresent) { $bArgs.BindToMachine = $true }
         if ($HostMode) { $bArgs.HostMode = $HostMode }
         if ($InProcess.IsPresent) { $bArgs.InProcess = $true }
+        if ($Assets -and $Assets.Count -gt 0) {
+            $bArgs.Assets = @($Assets | ForEach-Object { Resolve-PwxeInputPath $_ $PSCmdlet.SessionState })
+        }
+        if ($Timeout -gt 0) { $bArgs.Timeout = $Timeout }
+        if ($WorkingDirectoryPolicy) { $bArgs.WorkingDirectoryPolicy = $WorkingDirectoryPolicy }
 
         if ($PSBoundParameters.ContainsKey('Runtime') -or $PSBoundParameters.ContainsKey('RuntimeMode')) {
             $bArgs.RuntimeMode = $Runtime
@@ -203,4 +224,30 @@ function Test-PwxeEnvironment {
     }
 }
 
-Export-ModuleMember -Function 'Invoke-Pwxe', 'Test-PwxeEnvironment' -Alias 'pwxe', 'New-PwxeExecutable'
+function New-SelfSignedCodeCert {
+    [CmdletBinding()]
+    param(
+        [string]$Subject = 'PwX Studio Local Code Signing',
+        [ValidateRange(1, 20)][int]$ValidYears = 3,
+        [string]$ExportPfxPath,
+        [securestring]$Password
+    )
+    $cn = if ($Subject -match '^CN=') { $Subject } else { "CN=$Subject" }
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $cn -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears($ValidYears)
+    if ($ExportPfxPath) {
+        if (-not $Password) { throw 'Password (SecureString) is required when ExportPfxPath is specified.' }
+        $parent = Split-Path -Parent $ExportPfxPath
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+        Export-PfxCertificate -Cert $cert -FilePath $ExportPfxPath -Password $Password | Out-Null
+    }
+    [pscustomobject]@{
+        Thumbprint    = $cert.Thumbprint
+        Subject       = $cert.Subject
+        NotAfter      = $cert.NotAfter
+        StoreLocation = 'Cert:\CurrentUser\My'
+        ExportPfxPath = $ExportPfxPath
+        Certificate   = $cert
+    }
+}
+
+Export-ModuleMember -Function 'Invoke-Pwxe', 'Test-PwxeEnvironment', 'New-SelfSignedCodeCert' -Alias 'pwxe', 'New-PwxeExecutable'

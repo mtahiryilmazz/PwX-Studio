@@ -8,6 +8,12 @@ Project: pwxe — Standalone PowerShell to EXE Build Engine
 
 ---
 
+## [2.2.0] - 2026-12-03
+### Added
+- Multi-asset bundling (`-Assets`) exposing runtime assets via `$env:PWX_ASSET_DIR` with automatic temp cleanup.
+- Execution policies: `-Timeout` (seconds, exits `124` on timeout) and `-WorkingDirectoryPolicy` (`Caller`, `ExeDirectory`, `Temp`).
+- `New-SelfSignedCodeCert` exported cmdlet for 1-click local code signing certificate generation.
+
 ## [2.1.0] — 2026-11-30
 
 ### Fixed

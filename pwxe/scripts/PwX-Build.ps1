@@ -51,7 +51,10 @@ param(
     [switch]$EncryptPayload,
     [switch]$BindToMachine,
     [ValidateSet('Subprocess', 'InProcess')][string]$HostMode = 'Subprocess',
-    [switch]$InProcess
+    [switch]$InProcess,
+    [string[]]$Assets,
+    [ValidateRange(0, 86400)][int]$Timeout = 0,
+    [ValidateSet('Caller', 'ExeDirectory', 'Temp')][string]$WorkingDirectoryPolicy = 'Caller'
 )
 
 Set-StrictMode -Version 2.0
@@ -496,6 +499,137 @@ function Repair-NuGetSources {
     return (Test-NuGetReady $DotnetExe)
 }
 
+function Resolve-ValidatedOutputPath {
+    param(
+        [string]$RawOutput,
+        [bool]$OutputProvided,
+        [string]$ResolvedSource,
+        [System.Management.Automation.SessionState]$CallerSessionState
+    )
+    if ($OutputProvided -and [string]::IsNullOrWhiteSpace($RawOutput)) {
+        Stop-Build 'PWX1005' 'Output path cannot be empty or whitespace.'
+    }
+    if ([string]::IsNullOrWhiteSpace($RawOutput)) {
+        return [IO.Path]::ChangeExtension($ResolvedSource, '.exe')
+    }
+
+    $hasInvalidPathChars = {
+        param([string]$Val)
+        $badPathChars = [IO.Path]::GetInvalidPathChars()
+        if ($Val.IndexOfAny($badPathChars) -ge 0) { return $true }
+        if ($Val.IndexOfAny([char[]]@('"', '<', '>', '|', '*', '?')) -ge 0) { return $true }
+        foreach ($ch in $Val.ToCharArray()) {
+            if ([int]$ch -lt 32) { return $true }
+        }
+        return $false
+    }
+
+    if (& $hasInvalidPathChars $RawOutput) {
+        Stop-Build 'PWX1005' "Output path contains invalid characters: $RawOutput"
+    }
+    if ($RawOutput -match '[\\/]$' -or $RawOutput -match '(^|[\\/])\.\.?$' -or $RawOutput -match '^[^\\/:]+:(\.\.?|[\\/])?$') {
+        Stop-Build 'PWX1005' "Output path must specify a file name, not a directory or drive root: $RawOutput"
+    }
+
+    $outProvider = $null
+    $outDrive = $null
+    $resolved = $null
+    try {
+        $resolved = $CallerSessionState.Path.GetUnresolvedProviderPathFromPSPath($RawOutput, [ref]$outProvider, [ref]$outDrive)
+    }
+    catch {
+        Stop-Build 'PWX1005' "Output path is invalid: $RawOutput"
+    }
+
+    if ($outProvider -and $outProvider.Name -ne 'FileSystem') {
+        Stop-Build 'PWX1005' "Output path must target the FileSystem provider: $RawOutput"
+    }
+    if ([string]::IsNullOrWhiteSpace($resolved) -or (& $hasInvalidPathChars $resolved)) {
+        Stop-Build 'PWX1005' "Output path is invalid: $RawOutput"
+    }
+    if ($resolved -match '[\\/]$') {
+        Stop-Build 'PWX1005' "Output path must specify a file name, not a directory: $RawOutput"
+    }
+
+    $rest = $null
+    if ($resolved.StartsWith('\\')) {
+        if ($resolved -notmatch '^\\\\([^\\\/]+)\\([^\\\/]+)(?:\\(.*))?$') {
+            Stop-Build 'PWX1005' "Output UNC path is invalid: $RawOutput"
+        }
+        $uncServer = $Matches[1]
+        $uncShare  = $Matches[2]
+        $rest      = $Matches[3]
+        $badUncChars = [IO.Path]::GetInvalidFileNameChars()
+        if ($uncServer.IndexOfAny($badUncChars) -ge 0 -or $uncShare.IndexOfAny($badUncChars) -ge 0 -or
+            $uncServer -eq '.' -or $uncServer -eq '..' -or $uncShare -eq '.' -or $uncShare -eq '..') {
+            Stop-Build 'PWX1005' "Output UNC path is invalid: $RawOutput"
+        }
+    }
+    elseif ($resolved -match '^[A-Za-z]:[\\/](.*)$') {
+        $rest = $Matches[1]
+    }
+    else {
+        Stop-Build 'PWX1005' "Output path format is invalid: $RawOutput"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($rest)) {
+        Stop-Build 'PWX1005' "Output path must specify a file name: $RawOutput"
+    }
+
+    $segments = @($rest -split '[\\/]' | Where-Object { $_ -ne '' })
+    if ($segments.Count -eq 0) {
+        Stop-Build 'PWX1005' "Output path must specify a file name: $RawOutput"
+    }
+
+    $badFileNameChars = [IO.Path]::GetInvalidFileNameChars()
+    foreach ($seg in $segments) {
+        if ($seg.IndexOfAny($badFileNameChars) -ge 0) {
+            Stop-Build 'PWX1005' "Output path contains invalid segment '$seg': $RawOutput"
+        }
+        if ($seg -ne '.' -and $seg -ne '..' -and $seg -match '[\s.]$') {
+            Stop-Build 'PWX1005' "Output path segment cannot end with whitespace or a period: $seg"
+        }
+    }
+
+    $leaf = $segments[$segments.Count - 1]
+    if ($leaf -eq '.' -or $leaf -eq '..' -or $leaf -match '^\.[^.]*$') {
+        Stop-Build 'PWX1005' "Output filename is invalid: $leaf"
+    }
+    $leafStem = if ($leaf.Contains('.')) { $leaf.Substring(0, $leaf.IndexOf('.')) } else { $leaf }
+    if ([string]::IsNullOrWhiteSpace($leafStem) -or $leafStem -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') {
+        Stop-Build 'PWX1005' "Output filename is invalid or reserved: $leaf"
+    }
+    $leafBaseStem = [IO.Path]::GetFileNameWithoutExtension($leaf)
+    if ([string]::IsNullOrWhiteSpace($leafBaseStem) -or $leafBaseStem -match '[\s.]$') {
+        Stop-Build 'PWX1005' "Output filename stem cannot be empty or end with whitespace or a period: $leaf"
+    }
+
+    try {
+        $resolved = [IO.Path]::GetFullPath($resolved)
+    }
+    catch {
+        Stop-Build 'PWX1005' "Output path is invalid: $RawOutput"
+    }
+
+    if (Test-Path -LiteralPath $resolved -PathType Container -ErrorAction SilentlyContinue) {
+        Stop-Build 'PWX1005' "Output path points to an existing directory: $resolved"
+    }
+
+    try {
+        if (-not [IO.Path]::GetExtension($resolved)) { $resolved += '.exe' }
+        $resolved = [IO.Path]::GetFullPath($resolved)
+    }
+    catch {
+        Stop-Build 'PWX1005' "Output path is invalid: $RawOutput"
+    }
+
+    if (Test-Path -LiteralPath $resolved -PathType Container -ErrorAction SilentlyContinue) {
+        Stop-Build 'PWX1005' "Output path points to an existing directory: $resolved"
+    }
+
+    return $resolved
+}
+
 # ---------------------------------------------------------------- Main build pipeline
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $workDir = $null
@@ -566,20 +700,7 @@ try {
     if ([IO.Path]::GetExtension($src) -ne '.ps1') { Add-Diag 'Warning' 'PWX1002' 'Source file extension is not .ps1.' }
 
     # 2) Output path resolution
-    if ([string]::IsNullOrWhiteSpace($Output)) { $Output = [IO.Path]::ChangeExtension($src, '.exe') }
-    try {
-        $Output = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
-    }
-    catch {
-        Stop-Build 'PWX1005' "Output path is invalid: $Output"
-    }
-    if (-not [IO.Path]::GetExtension($Output)) { $Output += '.exe' }
-    try {
-        $Output = [IO.Path]::GetFullPath($Output)
-    }
-    catch {
-        Stop-Build 'PWX1005' "Output path is invalid: $Output"
-    }
+    $Output = Resolve-ValidatedOutputPath -RawOutput $Output -OutputProvided ($PSBoundParameters.ContainsKey('Output')) -ResolvedSource $src -CallerSessionState $PSCmdlet.SessionState
     if ($Output -ieq $src) { Stop-Build 'PWX1004' 'Output path cannot be identical to source file.' }
     $outDir = Split-Path -Parent $Output
     try {
@@ -783,8 +904,24 @@ using System.Reflection;
 [assembly: AssemblyVersion("$FileVersion")]
 [assembly: AssemblyFileVersion("$FileVersion")]
 [assembly: AssemblyInformationalVersion("$(ConvertTo-CsLiteral $ProductVersion)")]
+namespace PwX { internal static class PwxPolicy { internal const int TimeoutSeconds = $Timeout; internal const string WorkingDirectoryPolicy = "$WorkingDirectoryPolicy"; } }
 "@
         [IO.File]::WriteAllText((Join-Path $workDir 'AssemblyInfo.cs'), $asmInfo, $script:Utf8Bom)
+
+        $hasAssets = $false
+        if ($Assets -and $Assets.Count -gt 0) {
+            Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+            $assetsZip = Join-Path $workDir 'assets.zip'
+            $zip = [System.IO.Compression.ZipFile]::Open($assetsZip, [System.IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach ($af in $Assets) {
+                    if (-not (Test-Path -LiteralPath $af -PathType Leaf)) { Stop-Build 'PWX1014' "Asset file not found: $af" }
+                    $leaf = [System.IO.Path]::GetFileName($af)
+                    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Resolve-Path -LiteralPath $af).Path, $leaf, [System.IO.Compression.CompressionLevel]::Optimal)
+                    $hasAssets = $true
+                }
+            } finally { $zip.Dispose() }
+        }
 
         $rsp = New-Object System.Collections.Generic.List[string]
         $rsp.Add('/nologo'); $rsp.Add($(if ($gui) { '/target:winexe' } else { '/target:exe' }))
@@ -815,6 +952,12 @@ using System.Reflection;
             $rsp.Add('/define:PWX_INPROCESS')
             $rsp.Add('/r:"' + $smaDll + '"')
             Write-Log 'Configured PS51 In-Process Host (zero subprocess mode via SMA runspace).'
+        }
+        if ($hasAssets) {
+            $rsp.Add('/define:PWX_HAS_ASSETS')
+            $rsp.Add('/r:System.IO.Compression.dll')
+            $rsp.Add('/r:System.IO.Compression.FileSystem.dll')
+            $rsp.Add('/resource:assets.zip,PwX.assets.zip')
         }
         $rsp.Add('/out:out.exe')
         if ($iconFull) { Copy-Item -LiteralPath $iconFull -Destination (Join-Path $workDir 'icon.ico'); $rsp.Add('/win32icon:icon.ico') }

@@ -490,9 +490,143 @@ Invoke-Check 'M-021' 'PwX-Build.ps1 doğrudan çağrıda eksik/göreli -Source/-
     }
 }
 
+# ---- M-022 Invalid -Output fails pre-build with PWX1005 (no PWX9000, no compilation)
+Invoke-Check 'M-022' 'Geçersiz -Output (karakter/dizin/sürücü/boşluk/son ek) derleme öncesi PWX1005 ile reddedilir' {
+    $badOutDir = Join-Path $outRoot 'path_invalid_output'
+    New-Item -ItemType Directory -Force -Path $badOutDir | Out-Null
+    $existingSubDir = Join-Path $badOutDir 'existing_dir'
+    New-Item -ItemType Directory -Force -Path $existingSubDir | Out-Null
+    $drvRoot = Join-Path $badOutDir 'psdrive_root'
+    New-Item -ItemType Directory -Force -Path $drvRoot | Out-Null
+    $drvName = 'PwxTestOut'
+    Remove-PSDrive -Name $drvName -Force -ErrorAction SilentlyContinue
+    New-PSDrive -Name $drvName -PSProvider FileSystem -Root $drvRoot | Out-Null
+
+    $buildScriptPath = Join-Path $root 'scripts\PwX-Build.ps1'
+    $srcCopy = Join-Path $badOutDir 'src_copy.ps1'
+    Copy-Item -LiteralPath $sample -Destination $srcCopy -Force
+    $defaultCopyExe = Join-Path $badOutDir 'src_copy.exe'
+    $relOkExe = Join-Path $outRoot 'rel_ok.exe'
+    $multiDotExe = Join-Path $badOutDir 'multi.dot.exe'
+    $drvExe = Join-Path $drvRoot 'ok.exe'
+    $bracketExe = Join-Path $badOutDir '[valid_dir]\ok[1].exe'
+    Remove-Item -LiteralPath $defaultCopyExe, $relOkExe, $multiDotExe, $drvExe, $bracketExe -Force -ErrorAction SilentlyContinue
+
+    $targetsToTest = if ($SkipPS7) { @('PS51') } else { @('PS51', 'PS7') }
+    $invalidOutputs = @(
+        @{ Name = 'pipe';              Val = 'bad|out.exe' },
+        @{ Name = 'baddir';            Val = 'sub\bad<dir>\out.exe' },
+        @{ Name = 'wildcard';          Val = 'bad*out.exe' },
+        @{ Name = 'drive_pipe';        Val = 'C:bad|out.exe' },
+        @{ Name = 'bad_drive';         Val = 'a:b.exe' },
+        @{ Name = 'ads_colon';         Val = 'bad:stream.exe' },
+        @{ Name = 'nonfs';             Val = 'Env:\out.exe' },
+        @{ Name = 'dir_slash';         Val = '.\onlydir\' },
+        @{ Name = 'reserved';          Val = 'CON.exe' },
+        @{ Name = 'empty';             Val = '' },
+        @{ Name = 'whitespace';        Val = '   ' },
+        @{ Name = 'dot';               Val = '.' },
+        @{ Name = 'dotdot';            Val = '..' },
+        @{ Name = 'sub_dot';           Val = 'sub\.' },
+        @{ Name = 'sub_dotdot';        Val = 'sub\..' },
+        @{ Name = 'drive_only';        Val = 'C:' },
+        @{ Name = 'nonfs_colon';       Val = 'Env:' },
+        @{ Name = 'existing_dir_rel';  Val = '.\existing_dir' },
+        @{ Name = 'existing_dir_abs';  Val = $existingSubDir },
+        @{ Name = 'trailing_space';    Val = 'trailing .exe' },
+        @{ Name = 'trailing_dot';      Val = 'trailing..exe' }
+    )
+
+    $allOk = $true
+    $details = New-Object System.Collections.Generic.List[string]
+    Push-Location -LiteralPath $badOutDir
+    try {
+        $idx = 0
+        foreach ($tgt in $targetsToTest) {
+            foreach ($case in $invalidOutputs) {
+                $idx++
+                $logMod = Join-Path $badOutDir ("mod_${tgt}_$idx.log")
+                Remove-Item -LiteralPath $logMod -Force -ErrorAction SilentlyContinue
+                $rMod = Invoke-Pwxe -Source '.\src_copy.ps1' -Output $case.Val -Target $tgt -LogPath $logMod -Force
+                $eMod = $LASTEXITCODE
+                $has1005 = @($rMod.Diagnostics | Where-Object { $_.Code -eq 'PWX1005' }).Count -gt 0
+                $has1006 = @($rMod.Diagnostics | Where-Object { $_.Code -eq 'PWX1006' }).Count -gt 0
+                $has9000 = @($rMod.Diagnostics | Where-Object { $_.Code -eq 'PWX9000' }).Count -gt 0
+                $logTxt = if (Test-Path -LiteralPath $logMod) { Get-Content -LiteralPath $logMod -Raw -Encoding UTF8 } else { '' }
+                $compiled = ($logTxt -match 'csc\.exe compiling|dotnet publish running')
+                if ($rMod.Success -or ($eMod -ne 1) -or ($null -ne $rMod.OutputPath) -or -not $has1005 -or $has1006 -or $has9000 -or $compiled) {
+                    $allOk = $false
+                    $details.Add("mod/$tgt/$($case.Name):FAIL(succ=$($rMod.Success),exit=$eMod,1005=$has1005,1006=$has1006,9000=$has9000,comp=$compiled)")
+                }
+
+                $logDir = Join-Path $badOutDir ("dir_${tgt}_$idx.log")
+                Remove-Item -LiteralPath $logDir -Force -ErrorAction SilentlyContinue
+                $rDir = & $buildScriptPath -Source '.\src_copy.ps1' -Output $case.Val -Target $tgt -LogPath $logDir -Force
+                $eDir = $LASTEXITCODE
+                $d1005 = @($rDir.Diagnostics | Where-Object { $_.Code -eq 'PWX1005' }).Count -gt 0
+                $d1006 = @($rDir.Diagnostics | Where-Object { $_.Code -eq 'PWX1006' }).Count -gt 0
+                $d9000 = @($rDir.Diagnostics | Where-Object { $_.Code -eq 'PWX9000' }).Count -gt 0
+                $dLogTxt = if (Test-Path -LiteralPath $logDir) { Get-Content -LiteralPath $logDir -Raw -Encoding UTF8 } else { '' }
+                $dCompiled = ($dLogTxt -match 'csc\.exe compiling|dotnet publish running')
+                if ($rDir.Success -or ($eDir -ne 1) -or ($null -ne $rDir.OutputPath) -or -not $d1005 -or $d1006 -or $d9000 -or $dCompiled) {
+                    $allOk = $false
+                    $details.Add("dir/$tgt/$($case.Name):FAIL(succ=$($rDir.Success),exit=$eDir,1005=$d1005,1006=$d1006,9000=$d9000,comp=$dCompiled)")
+                }
+            }
+        }
+
+        $leakCandidates = @(
+            $defaultCopyExe,
+            (Join-Path $badOutDir 'existing_dir.exe'),
+            (Join-Path $badOutDir 'sub.exe'),
+            (Join-Path $badOutDir 'sub'),
+            (Join-Path $outRoot 'path_invalid_output.exe'),
+            (Join-Path (Split-Path -Parent $outRoot) 'module.exe')
+        )
+        foreach ($lk in $leakCandidates) {
+            if (Test-Path -LiteralPath $lk) {
+                $allOk = $false
+                $details.Add("leaked:$lk")
+            }
+        }
+        $trailingLeaks = @([IO.Directory]::GetFileSystemEntries($badOutDir) | Where-Object { [IO.Path]::GetFileName($_) -match '^trailing' })
+        if ($trailingLeaks.Count -gt 0) {
+            $allOk = $false
+            $details.Add("trailing_leak:$($trailingLeaks -join ',')")
+        }
+
+        # Valid relative parent, FileSystem PSDrive, bracket path, and multi-dot filename must still succeed
+        $rRel = Invoke-Pwxe -Source '.\src_copy.ps1' -Output '..\rel_ok.exe' -Target PS51 -Force
+        $relOk = $rRel.Success -and (Test-Path -LiteralPath $relOkExe)
+        if (-not $relOk) { $allOk = $false; $details.Add('rel_ok:FAIL') }
+
+        $rDrv = Invoke-Pwxe -Source '.\src_copy.ps1' -Output "${drvName}:\ok.exe" -Target PS51 -Force
+        $drvOk = $rDrv.Success -and (Test-Path -LiteralPath $drvExe)
+        if (-not $drvOk) { $allOk = $false; $details.Add('psdrive_ok:FAIL') }
+
+        $rBracket = Invoke-Pwxe -Source '.\src_copy.ps1' -Output '.\[valid_dir]\ok[1].exe' -Target PS51 -Force
+        $bracketOk = $rBracket.Success -and (Test-Path -LiteralPath $bracketExe)
+        if (-not $bracketOk) { $allOk = $false; $details.Add('bracket_valid:FAIL') }
+
+        $rMultiDot = Invoke-Pwxe -Source '.\src_copy.ps1' -Output '.\multi.dot.exe' -Target PS51 -Force
+        $multiDotOk = $rMultiDot.Success -and (Test-Path -LiteralPath $multiDotExe)
+        if (-not $multiDotOk) { $allOk = $false; $details.Add('multi_dot:FAIL') }
+
+        if ($allOk) {
+            $details.Add("Targets=$($targetsToTest -join ','); Cases=$($invalidOutputs.Count)x2; Pos=Rel,Drv,Bracket,MultiDot")
+        }
+        @($allOk, ($details -join '; '))
+    }
+    finally {
+        Pop-Location
+        Remove-PSDrive -Name $drvName -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Remove-Module pwxe -ErrorAction SilentlyContinue
 
 ($rows | Format-Table -AutoSize | Out-String -Width 200).TrimEnd() | Write-Host
 if ($rows | Where-Object Result -eq 'FAIL') { exit 1 }
 $global:LASTEXITCODE = 0
 exit 0
+                                          

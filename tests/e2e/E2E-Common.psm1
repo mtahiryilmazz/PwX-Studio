@@ -673,6 +673,24 @@ function Get-R4ForbiddenPatterns {
     return $patterns.ToArray()
 }
 
+$script:__e2eTrCulture = [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+
+function Test-R4PatternHit {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory)][string]$Token
+    )
+    if ([string]::IsNullOrEmpty($Text) -or [string]::IsNullOrEmpty($Token)) {
+        return $false
+    }
+    return (
+        ($Text.IndexOf($Token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+        ($Text.IndexOf($Token, [System.StringComparison]::CurrentCultureIgnoreCase) -ge 0) -or
+        ($script:__e2eTrCulture.CompareInfo.IndexOf($Text, $Token, [System.Globalization.CompareOptions]::IgnoreCase) -ge 0)
+    )
+}
+
 function Test-Utf8Bom {
     [CmdletBinding()]
     param(
@@ -696,14 +714,15 @@ function Get-RepoGitHubUrls {
     param(
         [Parameter(Mandatory)][string]$Text
     )
-    $urlMatches = [regex]::Matches($Text, 'https?://github\.com/[^\s)"''<>`]+')
+    $rxOpts = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $urlMatches = [regex]::Matches($Text, 'https?://github\.com/[^\s)"''<>`]+', $rxOpts)
     $all = New-Object System.Collections.Generic.List[string]
     $disallowed = New-Object System.Collections.Generic.List[string]
     $allowPattern = '^https?://github\.com/mtahiryilmazz/(PwX-Studio|pwxe)(/|$|\.git|#)'
     foreach ($m in $urlMatches) {
         $u = $m.Value
         $all.Add($u)
-        if ($u -notmatch $allowPattern) {
+        if (-not [regex]::IsMatch($u, $allowPattern, $rxOpts)) {
             $disallowed.Add($u)
         }
     }
@@ -773,6 +792,7 @@ Export-ModuleMember -Function @(
     'Invoke-PwXStudioLiveTest',
     'Initialize-E2ECompression',
     'Get-R4ForbiddenPatterns',
+    'Test-R4PatternHit',
     'Test-Utf8Bom',
     'Get-RepoGitHubUrls',
     'ConvertFrom-E2EMarkedJson',

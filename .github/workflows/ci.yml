@@ -1,0 +1,43 @@
+name: PwX Studio CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PwX Studio AST Syntax
+        shell: pwsh
+        run: |
+          $tok = $null; $err = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile('PwX-Studio-v2.2.0.ps1', [ref]$tok, [ref]$err)
+          if ($err.Count -gt 0) { $err | ForEach-Object { Write-Error $_.Message }; exit 1 }
+          Write-Host "AST syntax check passed."
+
+      - name: Run pwxe Module Tests
+        shell: pwsh
+        run: pwsh -NoProfile -File pwxe/tests/Test-Module.ps1
+
+      - name: Run pwxe InProcess Tests
+        shell: pwsh
+        run: pwsh -NoProfile -File pwxe/tests/Test-InProcessMode.ps1
+
+      - name: Run pwxe Payload Encryption Tests
+        shell: pwsh
+        run: pwsh -NoProfile -File pwxe/tests/Test-PayloadEncryption.ps1
+
+      - name: Run pwxe GUI Host Logic Tests
+        shell: pwsh
+        run: pwsh -NoProfile -File pwxe/tests/Test-GuiHostLogic.ps1
+
+      - name: Run v2.2.0 Feature & Headless CLI Tests
+        shell: pwsh
+        run: pwsh -NoProfile -File pwxe/tests/Test-V220Features.ps1

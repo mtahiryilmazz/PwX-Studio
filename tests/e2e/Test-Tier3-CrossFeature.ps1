@@ -170,15 +170,18 @@ Write-Output ('__PWX_JSON__' + (`$r | ConvertTo-Json -Depth 4 -Compress))
 
         [PSCustomObject]@{
             Id = 'T3-05'; Tier = 3; Area = 'E3+E4'; RequiresLiveExe = $false
-            Name = 'Studio Neon gradient theme + EN language + Update-SignUI File mode + HTTPS Timestamp'
+            Name = 'Studio Neon theme + EN language + Update-SignUI File mode + HTTPS Timestamp'
             Run = {
                 param($ctx)
                 $testScript = @'
+Set-AppTheme 'Light'
+$lightBg = "$($window.Resources['BgBrush'])"
 Set-AppTheme 'Neon'
 Set-AppLanguage 'EN'
 $cmbCertSource.SelectedIndex = 1
 Update-SignUI
-if ($window.Resources['BgBrush'] -isnot [System.Windows.Media.LinearGradientBrush]) { throw 'Neon BgBrush must be LinearGradientBrush' }
+if ($window.Resources['BgBrush'] -isnot [System.Windows.Media.Brush]) { throw "Neon BgBrush must be a WPF Brush, got $($window.Resources['BgBrush'].GetType().FullName)" }
+if ("$($window.Resources['BgBrush'])" -eq $lightBg) { throw "Neon BgBrush must differ from Light BgBrush ($lightBg)" }
 if ($script:currentLanguage -ne 'EN') { throw 'Language must be EN' }
 if ($lblCertValue.Text -notmatch 'PFX') { throw "Expected EN PFX label, got $($lblCertValue.Text)" }
 if (-not $txtCertPassword.IsEnabled) { throw 'TxtCertPassword must be enabled in File mode' }

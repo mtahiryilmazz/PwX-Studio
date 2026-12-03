@@ -84,7 +84,50 @@ namespace PwX.Stub
 #endif
                 }
 
+#if PWX_HAS_ASSETS
+                using (Stream assetStream = asm.GetManifestResourceStream("PwX.assets.zip"))
+                {
+                    if (assetStream != null)
+                    {
+                        string assetDir = Path.Combine(workDir, "assets");
+                        Directory.CreateDirectory(assetDir);
+                        string fullAssetRoot = Path.GetFullPath(assetDir);
+                        using (System.IO.Compression.ZipArchive archive = new System.IO.Compression.ZipArchive(assetStream, System.IO.Compression.ZipArchiveMode.Read))
+                        {
+                            foreach (System.IO.Compression.ZipArchiveEntry entry in archive.Entries)
+                            {
+                                string destPath = Path.GetFullPath(Path.Combine(assetDir, entry.FullName));
+                                if (!destPath.StartsWith(fullAssetRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                                if (string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(destPath); continue; }
+                                Directory.CreateDirectory(Path.GetDirectoryName(destPath));
+                                using (Stream es = entry.Open())
+                                using (FileStream ofs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                                {
+                                    es.CopyTo(ofs);
+                                }
+                            }
+                        }
+                        Environment.SetEnvironmentVariable("PWX_ASSET_DIR", assetDir);
+                    }
+                }
+#endif
+                if (string.Equals(PwxPolicy.WorkingDirectoryPolicy, "ExeDirectory", StringComparison.OrdinalIgnoreCase))
+                {
+                    string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+                    if (!string.IsNullOrEmpty(exeDir) && Directory.Exists(exeDir)) Environment.CurrentDirectory = exeDir;
+                }
+                else if (string.Equals(PwxPolicy.WorkingDirectoryPolicy, "Temp", StringComparison.OrdinalIgnoreCase))
+                {
+                    Environment.CurrentDirectory = workDir;
+                }
+
 #if PWX_INPROCESS
+                System.Threading.Timer timeoutTimer = null;
+                if (PwxPolicy.TimeoutSeconds > 0)
+                {
+                    timeoutTimer = new System.Threading.Timer(delegate { Environment.Exit(124); }, null, PwxPolicy.TimeoutSeconds * 1000, System.Threading.Timeout.Infinite);
+                }
+                try {
                 string scriptText = File.ReadAllText(scriptPath, Encoding.UTF8);
                 InitialSessionState iss = InitialSessionState.CreateDefault();
                 iss.ExecutionPolicy = Microsoft.PowerShell.ExecutionPolicy.Bypass;
@@ -146,6 +189,7 @@ namespace PwX.Stub
                         return 0;
                     }
                 }
+                } finally { if (timeoutTimer != null) timeoutTimer.Dispose(); }
 #else
                 StringBuilder sb = new StringBuilder();
                 sb.Append("-NoProfile -ExecutionPolicy Bypass -STA ");
@@ -170,7 +214,18 @@ namespace PwX.Stub
 #if PWX_NO_OUTPUT
                     if (psi.RedirectStandardOutput) p.StandardOutput.ReadToEnd();
 #endif
-                    p.WaitForExit();
+                    if (PwxPolicy.TimeoutSeconds > 0)
+                    {
+                        if (!p.WaitForExit(PwxPolicy.TimeoutSeconds * 1000))
+                        {
+                            try { p.Kill(); } catch { }
+                            return 124;
+                        }
+                    }
+                    else
+                    {
+                        p.WaitForExit();
+                    }
                     return p.ExitCode;
                 }
 #endif
