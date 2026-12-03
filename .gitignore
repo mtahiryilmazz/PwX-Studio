@@ -52,3 +52,18 @@ Printer_Enterprise_*.ps1
 Ultimate_Printer_*.ps1
 WinUtil.*
 
+
+# Local-only docs & internal notes (kept on disk, excluded from repo)
+AGENTS.md
+PROJECT_CHRONICLE_*.md
+docs/
+.github/ISSUE_TEMPLATE/
+.github/PULL_REQUEST_TEMPLATE.md
+# Security: never commit keys, certs, or env files
+*.pfx
+*.p12
+*.key
+*.pem
+.env
+.env.*
+
