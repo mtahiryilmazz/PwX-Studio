@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mtahiryilmazz/PwX-Studio/releases/latest"><img src="https://img.shields.io/badge/release-v2.0.0-blue.svg?style=flat-square" alt="Latest Release"></a>
+  <a href="https://github.com/mtahiryilmazz/PwX-Studio/releases/latest"><img src="https://img.shields.io/badge/release-v2.2.0-blue.svg?style=flat-square" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg?style=flat-square" alt="Platform: Windows">
-  <img src="https://img.shields.io/badge/Engine-pwxe%20v2.0.0-success.svg?style=flat-square" alt="Engine: pwxe v2.0.0">
+  <img src="https://img.shields.io/badge/Engine-pwxe%20v2.2.0-success.svg?style=flat-square" alt="Engine: pwxe v2.2.0">
   <img src="https://img.shields.io/badge/security-audited-success.svg?style=flat-square" alt="Security Audited">
 </p>
 
@@ -39,7 +39,15 @@
 
 **PwX Studio**, PowerShell (`.ps1`) betiklerinizi tek bir tıklamayla taşınabilir Windows çalıştırılabilir (`.exe`) dosyalarına dönüştürmek için tasarlanmış, modern ve kullanıcı dostu bir masaüstü uygulamasıdır.
 
-PwX Studio içinde çalışan çekirdek derleme motoru `pwxe` olarak bağımsız bir PowerShell modülü ve CLI aracı olarak da kullanılabilir. PS7 çıktıları varsayılan olarak `SelfContained` üretilir; isteğe bağlı `FrameworkDependent` modu çok daha küçük çıktı verir ancak hedefte .NET 8 Runtime gerektirir.
+PwX Studio içinde çalışan çekirdek derleme motoru `pwxe` (`v2.2.0`) olarak bağımsız bir PowerShell modülü ve CLI aracı olarak da kullanılabilir. PS7 çıktıları varsayılan olarak `SelfContained` üretilir; isteğe bağlı `FrameworkDependent` modu çok daha küçük çıktı verir ancak hedefte .NET 8 Runtime gerektirir.
+
+### 🆕 v2.2.0 Yenilikleri
+- **Çerçevesiz Kavisli Arayüz & 12 Renkli Tema Kartelası:** Başlık çubuğunda küçült/büyüt/kapat kontrolleri ve giysi simgeli 4×3 canlı tema kartelası.
+- **İkon Stüdyo & 6 Boyutlu Görsel → ICO:** Otomatik dil algılamalı (`sl=auto`) web ikon arama ve `256/128/64/48/32/16` yüksek kaliteli ICO dönüştürme.
+- **Çoklu Dosya (Asset) Paketleme:** `-Assets` ile gömülen ek dosyalar çalışma zamanında `$env:PWX_ASSET_DIR` üzerinden erişilebilir.
+- **Yürütme Politikaları:** `-Timeout` (çıkış kodu `124`) ve `-WorkingDirectoryPolicy` (`Caller` / `ExeDirectory` / `Temp`).
+- **Headless CLI & `.pwxproj`:** `PwX-Studio-v2.2.0.ps1 -Project <dosya.pwxproj> -Headless` ile GUI açmadan otomasyon derlemesi.
+- **1-Tık Self-Signed Kod İmzalama:** `New-SelfSignedCodeCert`, HTTPS TSA ve `[SecureString]` PFX imzalama.
 
 ---
 
